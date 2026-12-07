@@ -116,5 +116,73 @@ class SpawnPassesTheFlagsTests(unittest.TestCase):
                     self.assertEqual(self._spawn_flags(spawn), (sys.platform, expected))
 
 
+class ResolveArgvTests(unittest.TestCase):
+    """Windows PATHEXT resolution for ``argv[0]`` without shell=True."""
+
+    def test_posix_returns_list_unchanged(self) -> None:
+        import boundedrun_spawn
+
+        seen: list[object] = []
+
+        def fake_which(cmd: str, path: str | None = None) -> str | None:
+            seen.append((cmd, path))
+            return None
+
+        result = boundedrun_spawn.resolve_argv(
+            ("exiftool", "-j"),
+            None,
+            platform="linux",
+            which=fake_which,
+        )
+        self.assertEqual(result, ["exiftool", "-j"])
+        self.assertEqual(seen, [])
+
+    def test_win32_resolves_through_env_path_and_keeps_missing(self) -> None:
+        import boundedrun_spawn
+
+        seen: list[tuple[str, str | None]] = []
+
+        def fake_which(cmd: str, path: str | None = None) -> str | None:
+            seen.append((cmd, path))
+            return r"C:\bin\exiftool.cmd" if cmd == "exiftool" else None
+
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv(
+                ["exiftool", "-j"],
+                {"FOO": "1", "Path": r"C:\bin"},
+                platform="win32",
+                which=fake_which,
+            ),
+            [r"C:\bin\exiftool.cmd", "-j"],
+        )
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv(
+                ["missing", "arg"],
+                {"FOO": "1"},
+                platform="win32",
+                which=fake_which,
+            ),
+            ["missing", "arg"],
+        )
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv(
+                ["missing"], None, platform="win32", which=fake_which
+            ),
+            ["missing"],
+        )
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv([], None, platform="win32", which=fake_which),
+            [],
+        )
+        self.assertEqual(
+            seen,
+            [
+                ("exiftool", r"C:\bin"),
+                ("missing", None),
+                ("missing", None),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

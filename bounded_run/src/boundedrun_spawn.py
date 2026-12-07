@@ -58,7 +58,9 @@ and this ``src/``'s siblings only; the text-mode stream policy arrives as argume
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TypeVar
@@ -102,6 +104,32 @@ def _stdin_mode(piped_stdin: bool) -> int:
     return subprocess.PIPE if piped_stdin else subprocess.DEVNULL
 
 
+def resolve_argv(
+    argv: Sequence[str],
+    env: Mapping[str, str] | None,
+    *,
+    platform: str = sys.platform,
+    which: Callable[..., str | None] = shutil.which,
+) -> list[str]:
+    """*argv* as a list, resolving ``argv[0]`` via ``PATHEXT`` on Windows.
+
+    ``CreateProcess`` on Windows resolves ``.exe`` only, not ``.cmd`` or ``.bat``
+    wrappers that ``shutil.which`` finds on ``PATH``. Resolving ``argv[0]`` here keeps
+    ``shutil.which`` and ``run_bounded`` in agreement without invoking ``shell=True``.
+    """
+    args = list(argv)
+    if platform == "win32" and args:
+        path_env = (
+            next((v for k, v in env.items() if k.upper() == "PATH"), None)
+            if env is not None
+            else None
+        )
+        resolved = which(args[0], path=path_env)
+        if resolved is not None:
+            args[0] = resolved
+    return args
+
+
 def run_text(
     argv: Sequence[str],
     *,
@@ -132,7 +160,7 @@ def run_text(
     try:
         try:
             proc = subprocess.Popen(
-                list(argv),
+                resolve_argv(argv, env),
                 cwd=cwd,
                 env=env,
                 stdin=_stdin_mode(piped_stdin),
@@ -178,7 +206,7 @@ def run_bytes(
     try:
         try:
             proc = subprocess.Popen(
-                list(argv),
+                resolve_argv(argv, env),
                 cwd=cwd,
                 env=env,
                 stdin=_stdin_mode(piped_stdin),

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sched_daily import refuse_bad_clock
+from sched_daily import DailySchedule, refuse_bad_clock
 
 #: The weekday names, in the order Task Scheduler spells them. Public because the
 #: caller's ``--day`` bounds itself to this tuple with argparse ``choices``, and a
@@ -122,3 +122,19 @@ def parse_schedule(day: str, time_hhmm: str) -> "WeeklySchedule | None":
     except ValueError:
         return None
     return WeeklySchedule(weekday=day, hour=parsed.hour, minute=parsed.minute)
+
+
+def launchd_interval(
+    schedule: "WeeklySchedule | DailySchedule", every_hour: bool
+) -> "dict[str, int]":
+    """The ``StartCalendarInterval`` of *schedule*.
+
+    No ``Weekday`` for a daily one, and only the minute when *every_hour* asks for a run
+    each hour.
+    """
+    if every_hour:
+        return {"Minute": schedule.minute}
+    interval = {"Hour": schedule.hour, "Minute": schedule.minute}
+    if isinstance(schedule, WeeklySchedule):
+        interval = {"Weekday": schedule.launchd_weekday, **interval}
+    return interval

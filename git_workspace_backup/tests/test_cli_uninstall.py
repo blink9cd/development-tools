@@ -145,7 +145,7 @@ class SystemToolPathTests(cc.CliCase):
         self.launchctl.prints = [launchd_agent.PRINT_ABSENT_RC, 0]
         host = replace(self.host(runner), run=run)
         self.assertEqual(self.main("--mode", "install", host=host), 0)
-        self.assertEqual(bounds, [launchd_agent.LAUNCHCTL_TIMEOUT_S] * 4)
+        self.assertEqual(bounds, [launchd_agent.LAUNCHCTL_TIMEOUT_S] * 5)
 
     def test_an_unknown_launchd_answer_is_launchd_agents_error_on_one_line(
         self,

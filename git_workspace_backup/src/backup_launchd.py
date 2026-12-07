@@ -33,7 +33,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import TextIO
+from typing import Final, TextIO
 
 # os_schedule_gen, the shared scheduler-artifact renderer, and launchd_agent, the shared
 # LaunchAgent install, uninstall and state read, each at one fixed place: its folder
@@ -53,6 +53,7 @@ from backup_agent_args import (  # noqa: E402 - same bootstrap block
     removal_report,
 )
 from backup_fs import make_private_dirs  # noqa: E402 - same
+from backup_launcher import launcher_program  # noqa: E402 - same
 from backup_proc import RunCmd  # noqa: E402 - same
 from backup_run import EXIT_OK, EXIT_UNRUNNABLE  # noqa: E402 - same bootstrap block
 from backup_status import AGENT_ABSENT, AGENT_LOADED, AGENT_UNKNOWN  # noqa: E402 - same
@@ -61,6 +62,9 @@ from launchd_agent import AgentState, Launchctl, LaunchdError  # noqa: E402 - sa
 #: The key launchd looks the agent up by, and so its plist's file name: the documented-contract
 #: exception to embedding a name. ``local.`` rather than a real reverse-DNS domain.
 LABEL = "local.workspace-backup.daily"
+#: The app the launcher form belongs to: System Settings' Login Items lists the agent under
+#: its row. Restated from that app's layout.json, which a test pins.
+LAUNCHER_BUNDLE_ID: Final = "local.engtoolkit.launcher"
 #: The daily run time install uses when none is given, as ``--time`` spells it.
 DEFAULT_TIME = "06:00"
 #: What every firing runs: a scheduled run, skipped on a day already covered.
@@ -125,6 +129,12 @@ class AgentSpec:
     #: The repository every firing names with ``--repo``; None names none, so the agent backs
     #: up the checkout its script sits in.
     repo: "Path | None" = None
+    #: The fstab handed to scratch_environment when the plist is rendered; None reads
+    #: none. A seam, so a test never reads the real one.
+    fstab: "Path | None" = None
+    #: The Toolkit Launcher executable the agent starts through; None runs the script
+    #: directly, the only form an export of this tool installs.
+    launcher: "str | None" = None
 
 
 @dataclass(frozen=True)
@@ -151,17 +161,63 @@ def baked_path(git_path: str) -> str:
 
 
 def render_plist(spec: AgentSpec) -> bytes:
-    """The plist bytes for *spec*: daily at its time and at load, every firing ``--if-due``."""
+    """The plist bytes for *spec*: daily at its time and at load, every firing ``--if-due``.
+
+    With no launcher, the direct form: the interpreter runs the script. With one, the
+    launcher form: the launcher is the program, so no script is handed to the generator,
+    and the working directory it would have derived from the script is named instead.
+    """
+    if spec.launcher is None:
+        return _build_plist(spec, spec.python, str(spec.script), agent_args(spec))
+    argv = launcher_program(
+        spec.launcher, spec.python, str(spec.script), agent_args(spec)
+    )
+    folder = str(PurePosixPath(spec.script).parent)
+    return _build_plist(
+        spec,
+        argv[0],
+        None,
+        tuple(argv[1:]),
+        folder,
+        apps=(LAUNCHER_BUNDLE_ID,),
+    )
+
+
+def _build_plist(
+    spec: AgentSpec,
+    program: str,
+    script: "str | None",
+    args: "tuple[str, ...]",
+    folder: "str | None" = None,
+    apps: "tuple[str, ...]" = launchd_agent.NO_APPS,
+) -> bytes:
+    """The plist running *program* with *script* and *args*, every other key from *spec*."""
     return os_schedule_gen.build_launchd_plist(
         spec.schedule,
-        spec.python,
-        str(spec.script),
+        program,
+        script,
         spec.state_base,
         baked_path(spec.git_path),
         label=LABEL,
-        args=agent_args(spec),
+        args=args,
         run_at_load=True,
+        working_directory=folder,
+        environment=scratch_environment(spec.home, spec.fstab),
+        apps=apps,
     )
+
+
+#: The fstab real_host hands scratch_environment: none, as this release routes nothing.
+LIVE_FSTAB: "Path | None" = None
+
+
+def scratch_environment(home: Path, fstab: "Path | None") -> "dict[str, str]":
+    """Nothing: this release routes no ``TMPDIR``, so the agent keeps launchd's own.
+
+    *home* and *fstab* are unread here. They are kept so the signature matches the
+    workspace build, where a configured scratch volume routes the agent's temporary files.
+    """
+    return {}
 
 
 def agent_args(spec: AgentSpec) -> "tuple[str, ...]":
@@ -193,9 +249,35 @@ def host_launchctl(run: RunCmd, uid: int, waiter: Waiter) -> Launchctl:
     return Launchctl(run=run_launchctl, uid=uid, clock=waiter.clock, sleep=waiter.sleep)
 
 
-def agent_state(ctl: Launchctl) -> str:
-    """Loaded, absent or unknown, from one ``launchctl print``: what status judges."""
-    return _STATUS_OF[launchd_agent.agent_state(ctl, LABEL)]
+@dataclass(frozen=True)
+class AgentReading:
+    """The agent's state as status judges it, and the problems launchd's print shows."""
+
+    state: str
+    problems: "tuple[str, ...]" = ()
+
+
+def installed_agent_reading(home: Path, ctl: Launchctl) -> AgentReading:
+    """The agent as launchd reads it, once its plist exists under *home*; absent while not.
+
+    Without its plist the agent does not load at the next login, whatever launchd holds
+    now, so launchd is not asked.
+    """
+    if not plist_path(home).exists():
+        return AgentReading(AGENT_ABSENT)
+    return agent_reading(ctl)
+
+
+def agent_reading(ctl: Launchctl) -> AgentReading:
+    """The agent's state from one ``launchctl print``, with its LWCR's problem if any.
+
+    A loaded agent whose launch constraint keys on its program's cdhash is one interpreter
+    upgrade from failing to launch, so that is a problem status reports.
+    """
+    reading = launchd_agent.print_service(ctl, LABEL)
+    flagged = launchd_agent.lwcr_needs_attention(reading)
+    problems = (launchd_agent.LWCR_CDHASH_REASON,) if flagged else ()
+    return AgentReading(_STATUS_OF[reading.state], problems)
 
 
 def install(
@@ -308,6 +390,8 @@ def _spec_problem(spec: AgentSpec) -> "str | None":
     }
     if spec.repo is not None:
         paths["repository"] = str(spec.repo)
+    if spec.launcher is not None:
+        paths["launcher"] = spec.launcher
     for name, value in paths.items():
         if any(unicodedata.category(char) == _CONTROL_CATEGORY for char in value):
             return f"the agent's {name} path holds a control character: {value!r}"
@@ -334,13 +418,15 @@ def _make_log_dir(spec: AgentSpec) -> "str | None":
 def _print_plan(
     spec: AgentSpec, uid: int, target: Path, data: bytes, out: TextIO
 ) -> None:
-    """What an install would write and run, for a dry run: launchd_agent's two verbs."""
+    """What an install would write and run, for a dry run: launchd_agent's three verbs."""
     logs = os_schedule_gen.logs_dir(spec.state_base)
     print(f"would create {logs} and write {target}:", file=out)
     print(data.decode("utf-8"), file=out)
     print("would run, waiting for launchd to confirm each:", file=out)
     bootout = [launchd_agent.LAUNCHCTL, "bootout", _service(uid)]
     print(f"  {shlex.join(bootout)}", file=out)
+    enable = [launchd_agent.LAUNCHCTL, "enable", _service(uid)]
+    print(f"  {shlex.join(enable)}", file=out)
     bootstrap = [launchd_agent.LAUNCHCTL, "bootstrap", f"gui/{uid}", str(target)]
     print(f"  {shlex.join(bootstrap)}", file=out)
 

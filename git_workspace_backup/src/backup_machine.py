@@ -126,7 +126,7 @@ def ensure_identity(
 def _kept_label(path: Path) -> "str | None":
     """The label the identity file at *path* holds; None when there is no file."""
     try:
-        data, _ = read_regular_file(path.parent, path.name)
+        data, _ = read_regular_file(path.parent, path.name, limit=IDENTITY_READ_LIMIT)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -144,9 +144,7 @@ def _kept_label(path: Path) -> "str | None":
 
 
 def _decoded(data: bytes) -> "str | None":
-    """*data* as text with surrounding whitespace dropped; None when it is too long or not UTF-8."""
-    if len(data) > IDENTITY_READ_LIMIT:
-        return None
+    """*data* as text with surrounding whitespace dropped; None when it is not UTF-8."""
     try:
         return data.decode(_UTF8).strip()
     except UnicodeDecodeError:

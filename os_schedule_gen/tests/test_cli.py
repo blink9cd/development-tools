@@ -92,7 +92,7 @@ class WritesTests(CliTestCase):
         self.assertIn(r"<URI>\job</URI>", text)
         self.assertIn("<Description>Scheduled job job</Description>", text)
         self.assertIn("<StartBoundary>2026-01-05T06:30:00</StartBoundary>", text)
-        self.assertIn("<ExecutionTimeLimit>PT120M</ExecutionTimeLimit>", text)
+        self.assertIn("<ExecutionTimeLimit>PT180M</ExecutionTimeLimit>", text)
         self.assertIn("<LogonType>S4U</LogonType>", text)
         self.assertIn("<ScheduleByDay>", text)
         self.assertNotIn("WorkingDirectory", text)
@@ -370,7 +370,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn("no escape", text)
 
     def test_help_shows_the_time_limit_default(self) -> None:
-        self.assertIn("120", sa.build_parser().format_help())
+        self.assertIn("180", sa.build_parser().format_help())
 
     def test_help_shows_no_default_a_person_could_not_type(self) -> None:
         # The other options say what leaving them out means; a bare False or None

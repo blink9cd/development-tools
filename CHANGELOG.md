@@ -2,6 +2,51 @@
 
 Notable changes to this project, newest first.
 
+## 0.4.0 - 2026-12-07
+
+### Added
+
+- `git_workspace_backup --mode status` now flags a loaded LaunchAgent whose launch
+  constraint (LWCR) is keyed on the interpreter's code hash (`cdhash`), since an
+  interpreter upgrade stops the agent's next launch.
+- The bundled `bounded_run` library gains a process-tree memory bound (`memory_limit=` on
+  `run_bounded`, failing closed with `MemoryWatchFailed` when the tree cannot be observed)
+  and a streaming entry point (`stream_bounded`) that keeps the same tree-kill and
+  memory-bound guarantees while streaming child output.
+- The bundled `launchd_agent` library gains `disable_agent`, `enable_agent`, `is_disabled`,
+  `parse_disabled`, `installed_plist`, `parse_daily_at`, `print_fields`, and the LWCR
+  classifier (`lwcr_key`, `lwcr_needs_attention`, `LWCR_CDHASH_REASON`), plus `apps=`
+  (`AssociatedBundleIdentifiers`) and `environment=` on `build_keepalive_plist`.
+- The bundled `os_schedule_gen` library's `build_launchd_plist` gains `environment=` for
+  extra `EnvironmentVariables` entries beside `PATH` and `apps=` (`associated_entry`,
+  `ASSOCIATED_KEY`, `NO_APPS`) for `AssociatedBundleIdentifiers`.
+
+### Changed
+
+- `launchd_agent.install_agent` now runs `launchctl enable` before `bootstrap`, so
+  reinstalling a previously disabled agent switches it back on. An empty `path_value` in
+  `build_keepalive_plist` or `build_launchd_plist` writes no `PATH` key instead of a blank
+  one.
+- `README.md` clarifies `SNAPSHOT` in the setup section's `--mode verify` command, and
+  `git_workspace_backup.md` drops time-relative phrasing.
+
+### Fixed
+
+- `git_workspace_backup --mode status`, post-promote confirmation in `--mode run`, and
+  pruning now read `MANIFEST.json` beneath the destination with `O_NOFOLLOW_ANY`,
+  `O_NONBLOCK`, `O_NOCTTY`, and a 64 MiB size cap, refusing symlinked, non-regular, or
+  oversized manifests before hashing.
+- `git_workspace_backup` now refuses binary LaunchAgent plists whose `ProgramArguments`
+  entries contain embedded NUL bytes with `AgentArgsError` instead of an unhandled
+  `ValueError`, and bounds reads of the machine identity file to `IDENTITY_READ_LIMIT`
+  (4 KiB) before decoding.
+- `launchd_agent.installed_plist` wraps all plistlib parse errors (including unknown XML
+  encodings and deeply nested plists) as `LaunchdError` rather than letting tracebacks
+  escape, and `lwcr_key` recognizes a `cdhash` nested under `$and` when no `$or` or `$not`
+  is present.
+- `bounded_run` bounds each memory-watchdog tree walk, fixes stream teardown and
+  interrupt-lock races, and resolves cross-platform test failures on Linux and Windows.
+
 ## 0.3.0 - 2026-11-17
 
 ### Added

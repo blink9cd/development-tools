@@ -166,14 +166,14 @@ def acquire(
         raise ValueError("private=True sets the lock file's mode; do not pass mode too")
     if private:
         flags = _OPEN_LOCK | _no_follow()
-        _make_private_dirs(path.parent)
-        mode = _PRIVATE_FILE_MODE
+        _make_private_dirs(path.parent)  # pragma: only-on posix
+        mode = _PRIVATE_FILE_MODE  # pragma: only-on posix
     else:
         flags = _OPEN_LOCK
         path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, flags, _DEFAULT_MODE if mode is None else mode)
     try:
-        if private:
+        if private:  # pragma: only-on posix
             _refuse_unless_own_file(fd, path)
         held = _try_lock(fd)
     except OSError:
@@ -185,7 +185,7 @@ def acquire(
     return Lock(fd)
 
 
-def _make_private_dirs(path: Path) -> None:
+def _make_private_dirs(path: Path) -> None:  # pragma: only-on posix
     """Create *path* and each missing parent ``_PRIVATE_DIR_MODE``; an existing one is kept.
 
     One at a time, because ``mkdir(parents=True)`` gives the parents it makes the default
@@ -207,7 +207,7 @@ def _make_private_dirs(path: Path) -> None:
             _refuse_unless_own_dir(directory)
 
 
-def _refuse_unless_own_dir(directory: Path) -> None:
+def _refuse_unless_own_dir(directory: Path) -> None:  # pragma: only-on posix
     """Raise OSError unless *directory* is a real directory, ours, closed to everyone else.
 
     Its exact mode cannot be demanded, since what this process makes is 0o700 less the umask;
@@ -225,7 +225,7 @@ def _refuse_unless_own_dir(directory: Path) -> None:
     raise OSError(errno.EPERM, f"private lock parent {reason}", str(directory))
 
 
-def _refuse_unless_own_file(fd: int, path: Path) -> None:
+def _refuse_unless_own_file(fd: int, path: Path) -> None:  # pragma: only-on posix
     """Raise OSError unless *fd* is a regular file this user owns, with a single link.
 
     Read from the open descriptor, so it describes the very file about to be locked. Another
@@ -261,7 +261,7 @@ def is_held(path: Path, *, private: bool = False) -> bool:
     except FileNotFoundError:
         return False
     try:
-        if private:
+        if private:  # pragma: only-on posix
             _refuse_unless_own_file(fd, path)
         if not _try_lock(fd):
             return True

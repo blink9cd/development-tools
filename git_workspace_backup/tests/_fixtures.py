@@ -107,10 +107,14 @@ PLANTED_MTIME_NS = 1_000_000_000 * 1_000_000_000
 #: - launchctl: bootout, bootstrap or print act on the real launchd domain, where they can
 #:   install or remove a live agent;
 #: - osascript: reads the real Foundation and iCloud state, and can post a notification;
-#: - memory_snapshot.py: ``--mode snapshot`` commits the host's auto-memory corpora.
+#: - memory_snapshot.py: ``--mode snapshot`` commits the host's auto-memory corpora;
+#: - stable_launcher.py: the Toolkit Launcher's CLI, whose ``locate`` reads the installed
+#:   app and runs codesign on it.
 #:
 #: A test that genuinely needs one of them calls ``backup_proc.run_cmd`` directly.
-NEVER_REAL = frozenset({"launchctl", "osascript", "memory_snapshot.py"})
+NEVER_REAL = frozenset(
+    {"launchctl", "osascript", "memory_snapshot.py", "stable_launcher.py"}
+)
 
 Route = Callable[[Sequence[str]], "tuple[int, str, str]"]
 

@@ -1,0 +1,35 @@
+gui/600/local.example.agent = {
+	active count = 0
+	path = $HOME/Library/LaunchAgents/local.example.agent.plist
+	type = LaunchAgent
+	state = not running
+
+	program = $HOME/project/.venv/bin/python
+	arguments = {
+		$HOME/project/.venv/bin/python
+		$HOME/project/tools/example/example.py
+		--mode
+		run
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	LWCR = {
+		"reqs" => {
+			"signing-identifier" => "local.example.launcher"
+			"validation-category" => 10
+		}
+		"vers" => 1
+		"comp" => 1
+		"ccat" => 0
+	}
+
+	domain = gui/600 [100020]
+	asid = 100020
+	minimum runtime = 10
+	exit timeout = 5
+	runs = 3
+	last exit code = 0
+}

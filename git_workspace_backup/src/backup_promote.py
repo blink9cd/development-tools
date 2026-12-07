@@ -51,6 +51,8 @@ _TIME_MARK = "T"
 _TIME_LENGTH = len("THHMMSS")
 INCOMING_PREFIX = ".incoming-"
 MANIFEST_READ_TIMEOUT_S = 60.0
+#: The most a manifest read back may hold: far beyond any archive listing this tool writes.
+MANIFEST_READ_LIMIT = 1 << 26
 
 RenameFn = Callable[[Path, Path], None]
 CopyTreeFn = Callable[[Path, Path], object]
@@ -277,15 +279,17 @@ def _read_beneath_destination(path: Path) -> bytes:
     itself is configuration, so it alone is opened following a link.
     """
     folder = path.parent
-    return read_regular_file(folder.parent, f"{folder.name}/{path.name}")[0]
+    return read_regular_file(
+        folder.parent, f"{folder.name}/{path.name}", limit=MANIFEST_READ_LIMIT
+    )[0]
 
 
-def _read_manifest_bounded(path: Path, timeout: float) -> "bytes | None":
+def read_manifest_beneath_destination(path: Path, timeout: float) -> "bytes | None":
     """:func:`_read_beneath_destination` on the watchdog; None when it fails or times out.
 
     The default reader would follow a symlinked manifest to matching bytes outside the snapshot
-    and call that proof, and would block opening a FIFO, pinning its thread for the life of the
-    process.
+    and call that proof, would block opening a FIFO, pinning its thread for the life of the
+    process, and would read an oversized file whole into memory before its hash failed.
     """
     return read_bytes_bounded(path, timeout, reader=_read_beneath_destination)
 
@@ -296,7 +300,7 @@ def prune(
     keep: int,
     *,
     protected: Collection[str] = (),
-    read_bounded: ReadBoundedFn = _read_manifest_bounded,
+    read_bounded: ReadBoundedFn = read_manifest_beneath_destination,
     remove_tree: RemoveTreeFn = _remove_tree,
 ) -> PruneResult:
     """Delete what :func:`plan_prune` names, when each deletion can be proven safe.

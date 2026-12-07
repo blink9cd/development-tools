@@ -188,7 +188,9 @@ naming the repository the agent now backs up. The agent runs
 `--mode run --if-due` daily at `--time` and again at load (`RunAtLoad`), because no calendar
 firing survives a power-off, only a sleep; `--if-due` turns the extra firing into a no-op on a
 day already covered. A sleeping Mac runs a missed firing on wake. Nothing runs while the user is
-logged out, since the agent is a per-user LaunchAgent.
+logged out, since the agent is a per-user LaunchAgent. The plist sets no `ProcessType`, so the
+job runs as `Standard` on purpose: `Background` starves a job's timed calls past their timeouts
+on a heavily loaded Mac (measured 2026-11-23 on the site's auto-publish agent).
 
 | Argument | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -246,7 +248,9 @@ and hands the rest to the shared `launchd_agent` library
    `../os_schedule_gen/os_schedule_gen.py`), named for `LABEL` in
    `src/backup_launchd.py`, before anything is unloaded;
 2. boots out any loaded copy, and polls until launchd reports the agent absent;
-3. bootstraps the plist, and polls until launchd reports the agent loaded, whatever bootstrap
+3. switches the agent on (`launchctl enable`), so an install also switches the agent back
+   on;
+4. bootstraps the plist, and polls until launchd reports the agent loaded, whatever bootstrap
    exited: one racing the old copy's teardown can fail while launchd goes on to load the agent.
 
 Every call is the absolute `/bin/launchctl`, under the library's bound on each call, and each wait
@@ -264,6 +268,29 @@ agent with a minimal environment rather than a login shell's. Its output and err
 `launchd.out.log` and `launchd.err.log` under `$HOME/.workspace_backup/logs`: the directory is
 `logs_dir`, and the two names are the ones `build_launchd_plist` writes into the plist, both in
 `../os_schedule_gen/os_schedule_gen.py`.
+
+**Through the Toolkit Launcher, where there is one.** launchd keys a Python agent's launch
+constraint on the interpreter's code hash, so an interpreter upgrade can stop the agent's next
+launch. Where the checkout holding this script also holds the workspace's stably signed launcher
+(`utilities/stable_launcher`), install asks that launcher's `locate` whether it is healthy and,
+when it is, writes the launcher form: the launcher is the program, handed `--python`, `--script`
+and `--`, then the agent's own arguments, with the script's folder named as the working
+directory. A launcher present but not healthy refuses install, dry runs included, with exit 2
+and a line saying to reinstall the launcher, or, when the launcher's allowlist refused the
+pair, to re-run with the virtual environment's `<venv>/bin/python` from the checkout the launcher
+was installed from, since a reinstall would not change that answer. Where the checkout holds none (off macOS, before
+the launcher is installed there, or in a copy of this tool outside the workspace), install
+writes the direct form exactly as it always has. The client is found with no search
+upward, and imported by location rather than by name, in `src/backup_launcher.py`: only
+under the root this tool sits under at its exact monorepo layout
+(`projects/development_tools/git_workspace_backup/...`), taken only when that root holds
+`.git`. An export lays the tool out under other folder names and a downloaded copy holds no
+`.git`, so a launcher planted above either is never used. Install passes the
+interpreter it runs under exactly as spelled, so one the launcher did not allowlist (a
+`python3` beside the `python` it records) fails `locate` rather than being quietly accepted.
+The launcher form's plist also carries `AssociatedBundleIdentifiers` naming Toolkit Launcher, so
+System Settings' Login Items lists the agent under that app; the direct form names no app and keeps
+its existing bytes.
 
 **What proves the install works.** The tests drive fakes of `launchctl` and `osascript`, so only
 a run that launchd itself starts, and that takes a snapshot, proves launchd can run Python and
@@ -346,6 +373,10 @@ problem and then any notes, when:
 - the last run failed or was incomplete, or it was skipped while the newest snapshot the ledger
   holds is incomplete;
 - launchd reports the agent's state as unknown;
+- launchd keys the loaded agent's launch constraint on its program's code hash, so the next
+  interpreter upgrade stops its next launch: the line is `launchd_agent`'s
+  `LWCR_CDHASH_REASON`, and where the Toolkit Launcher is installed, reinstalling the agent
+  through it clears it;
 - the installed agent's plist pins a `--destination` that is not the folder this status judges,
   once both are resolved and compared as APFS compares names: the line names both folders, and
   is added after the unjudged line too, since the agent writing elsewhere is the likeliest
@@ -636,7 +667,8 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | `src/backup_launchd.py` | install, uninstall and the agent's state, each through `../launchd_agent` |
 | `src/backup_preflight.py` | the CLI's refusals about the tool's own directory: a run in progress (the run lock probed through `../run_lock`, `private=True`), and a directory that is not this user's alone, which run and install then make owner-only |
 | `src/backup_restore_checks.py` | the refusals keeping `RESTORE.md`'s manifest values from changing what runs or where it writes |
-| `src/backup_agent_args.py` | what an installed agent's plist says it runs, read back for uninstall's report |
+| `src/backup_agent_args.py` | what an installed agent's plist says it runs, in either form, read back for uninstall's report |
+| `src/backup_launcher.py` | the Toolkit Launcher's client, found only in the script's own checkout and imported by location; whether install uses the launcher form |
 | `src/backup_cli_options.py` | which given options a mode's row does not consume, read from the parser |
 | `src/backup_snapshot_verify.py` | `--mode verify`: a promoted snapshot folder against its manifest and the ledger |
 

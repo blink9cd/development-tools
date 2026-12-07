@@ -112,6 +112,8 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(host.waiter, backup_launchd.Waiter())
         self.assertIs(host.out, sys.stdout)
         self.assertIs(host.err, sys.stderr)
+        # Construction only: nothing is installed, so no fstab is read.
+        self.assertEqual(host.fstab, backup_launchd.LIVE_FSTAB)
 
 
 class CliTests(cc.CliCase):

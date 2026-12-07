@@ -46,16 +46,17 @@ instances live in this module, and each was a real defect or a real near-miss:
 | `WeeklySchedule` | One weekly instant; every notation below is a property derived from it. Defined in `src/sched_weekly.py`. |
 | `parse_schedule(day, time_hhmm)` | The schedule from a CLI's `--day`/`--time`; `None` when the time is malformed. |
 | `DAYS` | The weekday names, in the order Task Scheduler spells them; bound a CLI's `--day` to this. |
-| `build_task_xml(schedule, python, script, start_date, *, task_name=TASK_NAME, description=..., args=("--mode", "run"), working_directory=None, execution_limit="PT2H", logon_type="S4U")` | Schema-valid least-privilege weekly or daily Task Scheduler XML; one call to `render_task_xml`. |
+| `build_task_xml(schedule, python, script, start_date, *, task_name=TASK_NAME, description=..., args=("--mode", "run"), working_directory=None, execution_limit="PT3H", logon_type="S4U")` | Schema-valid least-privilege weekly or daily Task Scheduler XML; one call to `render_task_xml`. |
 | `render_task_xml(*, task_name, description, triggers, logon_type, command, arguments, working_directory, execution_limit)` | Any least-privilege Task Scheduler task, from a trigger list. |
 | `WeeklyAt` · `DailyAt` · `RepeatEvery` · `AtLogon` · `TaskTrigger` | The trigger types `render_task_xml` renders, and their union. |
 | `LOGON_TYPES` | The logon types `render_task_xml` accepts; the constant in `src/sched_task_xml.py` is the list. |
 | `build_systemd_units(schedule, python, script, path_value, *, unit_basename=SYSTEMD_UNIT_BASENAME, description=..., args=("--mode", "run"), working_directory=None, time_limit_seconds=RUN_TIME_LIMIT_SECONDS)` | The `.service` then `.timer` text. |
-| `build_launchd_plist(schedule, python, script, state_dir, path_value, *, label=LAUNCHD_LABEL, args=("--mode", "run"), run_at_load=False, every_hour=False, working_directory=None, log_paths=None)` | The LaunchAgent plist, as bytes. |
+| `build_launchd_plist(schedule, python, script, state_dir, path_value, *, label=LAUNCHD_LABEL, args=("--mode", "run"), run_at_load=False, every_hour=False, working_directory=None, log_paths=None, environment=<none>, apps=<none>)` | The LaunchAgent plist, as bytes. |
 | `build_cron_line(schedule, python, script, path_value, *, args=("--mode", "run"), working_directory=None)` | The crontab line for an operator to paste. |
 | `build_parser()` · `main(argv=None)` | The command line's parser, and its entry point returning the exit code. |
 | `systemd_unit_dir(home, environ=None)` | Where a systemd user unit lives, honoring `XDG_CONFIG_HOME`. |
 | `launchd_plist_path(home, label=LAUNCHD_LABEL)` | Where the user LaunchAgent plist lives. |
+| `associated_entry(apps)` · `ASSOCIATED_KEY` · `NO_APPS` | The plist entry naming the app an agent belongs to (none for no apps), its key, and the empty default. |
 | `DailySchedule` · `parse_daily_time(time_hhmm)` | One instant that fires every day, and its `--time` parser (`None` when malformed). |
 | `logs_dir(state_dir)` | Where sweep logs live. One definition, because the launchd registrar must create it long before the sweep writes into it. |
 | `select_backend(platform, has_systemd=...)` | Which backend a platform installs into. Defined, with `systemd_unit_dir`, `logs_dir`, `requires_elevation` and `BACKEND_*`, in `src/sched_hosts.py`. |
@@ -86,10 +87,18 @@ defaults to the sweep's value, and those defaults are test-pinned byte for byte.
 would have been derived from the script's folder is then left out, so each scheduler uses
 its own default, unless `working_directory` names one. `build_launchd_plist` takes
 `state_dir=None` too, and `log_paths=(stdout, stderr)` in place of the two paths derived
-from it; with neither, the plist has no log keys. `build_cron_line` enters a
-`working_directory` with `cd "<dir>" &&` ahead of the command, so the job does not run if
-the directory cannot be entered; the directory must be absolute, because `cd` reads a
-leading `-` as an option.
+from it; with neither, the plist has no log keys. Its `environment=` mapping adds
+variables to `EnvironmentVariables` beside `PATH` (a scheduled agent's `TMPDIR`, say); by
+default it is empty and read-only, which changes no byte of the plist. `PATH` itself
+comes from `path_value` alone, so an `environment` naming it raises `ValueError`, and an
+empty `path_value` still writes no `PATH` key, extra variables or not. Its `apps=` names
+the app the agent belongs to, written as `AssociatedBundleIdentifiers`, so System
+Settings' Login Items lists the agent under that app's row; `associated_entry(apps)`
+builds the entry (nothing for none, `ValueError` for a blank or non-string id), and the
+default, none, writes no key and changes no byte. `build_cron_line` enters a
+`working_directory` with `cd "<dir>" &&` ahead of the command, so the job does
+not run if the directory cannot be entered; the directory must be absolute, because `cd`
+reads a leading `-` as an option.
 
 `every_hour=True` keeps only the schedule's minute, so the agent fires at that minute of every
 hour. It is for a caller that decides for itself whether a run is due, as the sweep's
@@ -121,7 +130,7 @@ The renderer raises `ValueError` before producing any XML when there are no trig
 the logon type is not in `LOGON_TYPES`, or when a repeat interval is outside 1 to 1440 minutes.
 
 `build_task_xml` keeps its positional signature, and with its keywords left at their
-defaults its output is unchanged: a test pins the sweep's task byte for byte.
+defaults its output is the sweep's task, which a test pins byte for byte.
 
 ## The command line
 
@@ -151,7 +160,7 @@ python os_schedule_gen.py --name NAME --time HH:MM --program PATH --output-dir D
 | `--working-directory DIR` | no | none | The working directory in every artifact; omitted, none is written and each scheduler uses its own default. Must be absolute, in the POSIX or the Windows sense, for every target; systemd and cron need a POSIX one. |
 | `--path-env PATH` | no | none: inherit | The job's `PATH` under systemd, launchd and cron, as the builders' `path_value`. |
 | `--log-dir DIR` | no | none | An absolute directory, for every target: launchd's `StandardOutPath` and `StandardErrorPath`, `<DIR>/<name>.out.log` and `.err.log`; omitted, both keys are left out. |
-| `--time-limit-minutes` | no | 120 | A whole number from 1 to 525600 (one year): the task's `ExecutionTimeLimit`, written `PT<n>M` as given rather than normalized, and systemd's `TimeoutStartSec`, in seconds. |
+| `--time-limit-minutes` | no | 180 | A whole number from 1 to 525600 (one year): the task's `ExecutionTimeLimit`, written `PT<n>M` as given rather than normalized, and systemd's `TimeoutStartSec`, in seconds. |
 | `--logon-type` | no | `S4U` | A `LOGON_TYPES` member; Task XML only. |
 | `--start-date` | no | today | `YYYY-MM-DD`: the task's `StartBoundary` date, "not before". |
 
@@ -205,7 +214,7 @@ A path is data, and a scheduler must read it back as exactly that path. So:
 
 - `WeeklySchedule` and `DailySchedule` raise `ValueError` when constructed with a weekday
   outside `DAYS`, an hour outside 0 to 23, a minute outside 0 to 59, or a `bool` hour or
-  minute (a `bool` is an `int`, so it passed the range check). The Task Scheduler
+  minute (a `bool` is an `int`, so it would pass the range check). The Task Scheduler
   XML uses the weekday as an element *name*, which no XML escape covers, so this check is
   what makes "every text field is XML-escaped" hold.
 - `build_systemd_units`, `build_cron_line` and `build_task_xml` raise `ValueError` for a
@@ -235,12 +244,12 @@ A path is data, and a scheduler must read it back as exactly that path. So:
 - **Arguments:** `args` are written bare only when `is_bare_word` holds: a non-empty run
   of ASCII letters, digits and `_ . / : = + , @ -`. None of those is whitespace, a quote,
   a backslash, `%`, `$`, `~`, a glob or an `sh` operator, so no format reads any of them
-  specially, and that is what keeps the sweep's `--mode run` byte for byte as it was. Any
+  specially, and that is what keeps the sweep's `--mode run` bare in every format. Any
   other argument takes its format's quoting: systemd's and cron's above, and in the Task
   XML the Windows command-line form (`CommandLineToArgvW`): double-quoted, with a run of
   backslashes doubled before a `"` (which is itself escaped) and at the end. The Task
-  XML's script word is always quoted, as it always was, and is now escaped the same way:
-  a `"` or a trailing `\` in it used to end the quote early.
+  XML's script word is always quoted and escaped the same way, so a `"` or a trailing `\`
+  in it cannot end the quote early.
 - **A `.bat` or `.cmd` program:** it is not run by `CommandLineToArgvW`. `cmd.exe` parses its
   command line instead, and treats `=`, `,` and `;` as delimiters between arguments, so
   `--level=3` arrives in a batch file as two words. The bare-word rule's guarantee that each

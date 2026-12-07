@@ -33,7 +33,7 @@ from _status_case import (
 import backup_config as bc
 import backup_icloud as bi
 import backup_status as bs
-from backup_fs import read_bytes_bounded, sha256_bytes
+from backup_fs import sha256_bytes
 from backup_ledger import (
     LAST_RUN_NAME,
     LEDGER_NAME,
@@ -43,7 +43,11 @@ from backup_ledger import (
 )
 from backup_manifest import MANIFEST_NAME, manifest_to_json
 from backup_model import Ledger
-from backup_promote import MANIFEST_READ_TIMEOUT_S, ReadBoundedFn
+from backup_promote import (
+    MANIFEST_READ_TIMEOUT_S,
+    ReadBoundedFn,
+    read_manifest_beneath_destination,
+)
 
 
 def refuse_launchctl(argv: Sequence[str]) -> "tuple[int, str, str]":
@@ -71,7 +75,7 @@ class GatherTests(unittest.TestCase):
     def gather(
         self,
         run: fx.FakeRunner,
-        read_bounded: ReadBoundedFn = read_bytes_bounded,
+        read_bounded: ReadBoundedFn = read_manifest_beneath_destination,
         *,
         now: datetime = NOW,
         destination: "Path | None" = None,
@@ -183,6 +187,17 @@ class GatherTests(unittest.TestCase):
         # Its file list is not believed either: only the manifest itself is asked about.
         [argv] = runner.calls
         self.assertEqual(fx.osascript_paths(argv), [str(path)])
+
+    def test_a_symlinked_manifest_is_not_trusted(self) -> None:
+        data = manifest_to_json(MANIFEST).encode()
+        outside = self.tmp / "outside-manifest.json"
+        outside.write_bytes(data)
+        folder = self.destination / NEWEST
+        folder.mkdir(parents=True)
+        (folder / MANIFEST_NAME).symlink_to(outside)
+        save_ledger(self.state, Ledger((entry(NEWEST, sha=sha256_bytes(data)),)))
+        facts = self.gather(runner_answering(all_uploaded))
+        self.assertIsNone(facts.newest_manifest)
 
     def test_bytes_that_hash_right_but_do_not_parse_are_no_manifest(self) -> None:
         self.place_manifest(NEWEST, b"{")

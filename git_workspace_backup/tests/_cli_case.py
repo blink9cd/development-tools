@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 import _fixtures as fx
+import _launcher_fixtures as lf
 
 import backup_launchd
 import backup_proc
@@ -52,6 +53,8 @@ class FakeLaunchctl:
     def __init__(self) -> None:
         self.prints: list[int] = []
         self.settled = 0
+        #: What a print that exits 0 says: a loaded agent's description.
+        self.print_stdout = ""
         self.argvs: list[list[str]] = []
 
     def __call__(self, argv: Sequence[str]) -> "tuple[int, str, str]":
@@ -59,7 +62,9 @@ class FakeLaunchctl:
         if argv[1] != "print":
             return 0, "", ""
         code = self.prints.pop(0) if self.prints else self.settled
-        return code, "", f"fixture print {code}" if code else ""
+        if code:
+            return code, "", f"fixture print {code}"
+        return code, self.print_stdout, ""
 
 
 class FakeOsascript:
@@ -96,6 +101,10 @@ class CliCase(unittest.TestCase):
         scratch = self.tmp / "system-temp"
         scratch.mkdir()
         self.enterContext(mock.patch.object(tempfile, "tempdir", str(scratch)))
+        # The launcher's client is found from backup_launcher's own location, which in the
+        # workspace is a real checkout holding the real launcher: point it into the fake
+        # host, which holds none, so install takes the direct form unless a case plants one.
+        self.enterContext(lf.point_at(self.script.parent.parent))
         self.launchctl = FakeLaunchctl()
         self.osascript = FakeOsascript()
         self.runner = self.fake_runner()
@@ -156,6 +165,9 @@ class CliCase(unittest.TestCase):
             waiter=waiter,
             out=io.StringIO(),
             err=io.StringIO(),
+            # Never written: absent reads as "no scratch volume", and the real /etc/fstab is
+            # never read.
+            fstab=self.tmp / "fstab",
         )
 
     @property

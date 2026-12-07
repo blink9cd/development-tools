@@ -71,7 +71,7 @@ class ConfirmationTests(RunCase):
             with self.subTest(read_back=read_back):
                 self.clock = START + timedelta(seconds=second)
                 with mock.patch.object(
-                    brun, "read_bytes_bounded", return_value=read_back
+                    brun, "read_manifest_beneath_destination", return_value=read_back
                 ):
                     self.assertEqual(self.run_backup(keep_one), brun.EXIT_ATTENTION)
                 record = self.last_run()
@@ -89,7 +89,9 @@ class ConfirmationTests(RunCase):
 
     def test_the_read_back_is_of_the_promoted_manifest(self) -> None:
         with mock.patch.object(
-            brun, "read_bytes_bounded", wraps=brun.read_bytes_bounded
+            brun,
+            "read_manifest_beneath_destination",
+            wraps=brun.read_manifest_beneath_destination,
         ) as read:
             self.assertEqual(self.run_backup(self.request()), brun.EXIT_OK)
         [(path, timeout)] = [call.args for call in read.call_args_list]
@@ -102,7 +104,9 @@ class ConfirmationTests(RunCase):
         refused = OSError(errno.EACCES, "fixture ledger refused")
         with self.subTest("unconfirmed"):
             with (
-                mock.patch.object(brun, "read_bytes_bounded", return_value=None),
+                mock.patch.object(
+                    brun, "read_manifest_beneath_destination", return_value=None
+                ),
                 mock.patch.object(brun, "save_ledger", side_effect=refused),
             ):
                 self.assertEqual(self.run_backup(self.request()), brun.EXIT_ATTENTION)
@@ -159,7 +163,9 @@ class ConfirmationTests(RunCase):
 
         with (
             mock.patch.object(brun, "promote", across_volumes),
-            mock.patch.object(brun, "read_bytes_bounded", return_value=None),
+            mock.patch.object(
+                brun, "read_manifest_beneath_destination", return_value=None
+            ),
         ):
             self.assertEqual(self.run_backup(self.request()), brun.EXIT_ATTENTION)
         record = self.last_run()

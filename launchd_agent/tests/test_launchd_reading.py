@@ -13,7 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -248,6 +248,7 @@ class BuildKeepalivePlistTest(unittest.TestCase):
         self,
         label: str,
         keep_alive: bool | Mapping[str, bool] = True,
+        apps: Sequence[str] = (),
     ) -> bytes:
         return launchd_agent.build_keepalive_plist(
             label=label,
@@ -261,7 +262,16 @@ class BuildKeepalivePlistTest(unittest.TestCase):
             log_paths=("/opt/tool/logs/out.log", "/opt/tool/logs/err.log"),
             path_value="/usr/bin:/bin",
             keep_alive=keep_alive,
+            apps=apps,
         )
+
+    def test_apps_name_the_agents_app(self) -> None:
+        plist = plistlib.loads(self._build(LABEL, apps=("local.example.app",)))
+        self.assertEqual(plist[launchd_agent.ASSOCIATED_KEY], ["local.example.app"])
+
+    def test_no_apps_writes_no_key(self) -> None:
+        plist = plistlib.loads(self._build(LABEL))
+        self.assertNotIn(launchd_agent.ASSOCIATED_KEY, plist)
 
     def test_round_trips_to_the_exact_dictionary(self) -> None:
         expected = {
@@ -302,3 +312,145 @@ class BuildKeepalivePlistTest(unittest.TestCase):
     def test_refuses_a_label_with_a_slash(self) -> None:
         with self.assertRaises(ValueError):
             self._build("local/escape")
+
+    def test_the_process_type_is_background_unless_told_otherwise(self) -> None:
+        self.assertEqual(
+            "Background", plistlib.loads(self._build(LABEL))["ProcessType"]
+        )
+
+    def test_each_documented_process_type_is_written(self) -> None:
+        for kind in ("Background", "Standard", "Adaptive", "Interactive"):
+            with self.subTest(kind=kind):
+                built = launchd_agent.build_keepalive_plist(
+                    label=LABEL,
+                    program_arguments=["/opt/tool/app"],
+                    working_directory="/opt/tool",
+                    log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+                    path_value="/usr/bin:/bin",
+                    process_type=kind,
+                )
+                self.assertEqual(kind, plistlib.loads(built)["ProcessType"])
+
+    def test_extra_environment_is_written_beside_path(self) -> None:
+        built = launchd_agent.build_keepalive_plist(
+            label=LABEL,
+            program_arguments=["/opt/tool/app"],
+            working_directory="/opt/tool",
+            log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+            path_value="/usr/bin:/bin",
+            environment={"PYTHONPATH": "/opt/tool/lib", "INVENTED": "1"},
+        )
+        self.assertEqual(
+            {"PATH": "/usr/bin:/bin", "PYTHONPATH": "/opt/tool/lib", "INVENTED": "1"},
+            plistlib.loads(built)["EnvironmentVariables"],
+        )
+
+    def test_an_empty_path_value_writes_no_path(self) -> None:
+        # An empty PATH would blank the agent's search path rather than leave launchd's own,
+        # so it is left out, as os_schedule_gen's launchd plist leaves it out.
+        built = launchd_agent.build_keepalive_plist(
+            label=LABEL,
+            program_arguments=["/opt/tool/app"],
+            working_directory="/opt/tool",
+            log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+            path_value="",
+            environment={"INVENTED": "1"},
+        )
+        self.assertEqual(
+            {"INVENTED": "1"}, plistlib.loads(built)["EnvironmentVariables"]
+        )
+
+    def test_extra_environment_may_not_set_path(self) -> None:
+        # path_value is the agent's whole PATH; a second source would silently win.
+        with self.assertRaises(ValueError) as caught:
+            launchd_agent.build_keepalive_plist(
+                label=LABEL,
+                program_arguments=["/opt/tool/app"],
+                working_directory="/opt/tool",
+                log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+                path_value="/usr/bin:/bin",
+                environment={"PATH": "/elsewhere"},
+            )
+        self.assertIn("path_value", str(caught.exception))
+
+    def test_refuses_a_process_type_launchd_does_not_document(self) -> None:
+        for kind in ("interactive", "Foreground", ""):
+            with self.subTest(kind=kind), self.assertRaises(ValueError) as caught:
+                launchd_agent.build_keepalive_plist(
+                    label=LABEL,
+                    program_arguments=["/opt/tool/app"],
+                    working_directory="/opt/tool",
+                    log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+                    path_value="/usr/bin:/bin",
+                    process_type=kind,
+                )
+            self.assertIn("ProcessType", str(caught.exception))
+
+
+#: A print with none of the fields read.
+_NO_FIELDS = launchd_agent.PrintFields(
+    state=None, last_exit_code=None, last_signal=None, pid=None, runs=None
+)
+
+
+class PrintFieldsTest(unittest.TestCase):
+    """The few top-level fields of a loaded agent's print, read when present."""
+
+    def test_a_running_agent(self) -> None:
+        got = launchd_agent.print_fields(
+            "gui/501/x = {\n\tstate = running\n\tpid = 42\n\truns = 3\n"
+            "\tlast exit code = 0\n}\n"
+        )
+        self.assertEqual(
+            got,
+            launchd_agent.PrintFields(
+                state="running",
+                last_exit_code=0,
+                last_signal=None,
+                pid=42,
+                runs=3,
+            ),
+        )
+
+    def test_a_crashed_agent_with_an_exit_code_and_its_words(self) -> None:
+        got = launchd_agent.print_fields(
+            "\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n"
+        )
+        self.assertEqual(
+            got,
+            launchd_agent.PrintFields(
+                state="not running",
+                last_exit_code=78,
+                last_signal=None,
+                pid=None,
+                runs=None,
+            ),
+        )
+
+    def test_a_signal_is_read_as_its_text(self) -> None:
+        got = launchd_agent.print_fields(
+            "\tstate = not running\n\tlast terminating signal = Trace/BPT trap: 5\n"
+        )
+        self.assertEqual(got.last_signal, "Trace/BPT trap: 5")
+        self.assertIsNone(got.last_exit_code)
+
+    def test_never_exited_is_no_exit_code(self) -> None:
+        got = launchd_agent.print_fields(
+            "\tstate = running\n\tlast exit code = (never exited)\n"
+        )
+        self.assertIsNone(got.last_exit_code)
+
+    def test_a_nested_field_is_not_the_agents(self) -> None:
+        # Two tabs deep belongs to a nested block (an endpoint, a spawn's details).
+        got = launchd_agent.print_fields("\t\tstate = active\n\t\tlast exit code = 9\n")
+        self.assertEqual(got, _NO_FIELDS)
+
+    def test_text_it_cannot_read_gives_no_fields(self) -> None:
+        self.assertEqual(
+            launchd_agent.print_fields("nothing launchd prints\n"),
+            _NO_FIELDS,
+        )
+
+    def test_a_count_that_is_not_a_number_is_none(self) -> None:
+        got = launchd_agent.print_fields("\truns = many\n\tpid = (none)\n")
+        self.assertEqual((got.runs, got.pid), (None, None))

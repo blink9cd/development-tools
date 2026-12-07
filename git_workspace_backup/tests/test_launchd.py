@@ -45,6 +45,8 @@ from _launchd_fixtures import (  # noqa: E402 - on sys.path just above
 SERVICE = f"gui/{UID}/{bl.LABEL}"
 PRINT = ["/bin/launchctl", "print", SERVICE]
 BOOTOUT = ["/bin/launchctl", "bootout", SERVICE]
+#: The enable install runs before its bootstrap: installing means on.
+SWITCH_ON = ["/bin/launchctl", "enable", SERVICE]
 #: A print that is neither loaded nor absent.
 UNKNOWN = (5, "", "fixture print failure\n")
 #: Enough reads of one unchanging answer to outlast the library's wait deadline.
@@ -67,6 +69,8 @@ class LaunchdTests(unittest.TestCase):
             schedule=os_schedule_gen.DailySchedule(hour=6, minute=0),
             git_path="/opt/fixture-git/bin/git",
             destination=Path("/opt/fixture-dest"),
+            # Absent until a case writes it, so the real /etc/fstab is never read.
+            fstab=self.home / "fstab",
         )
         self.out, self.err = io.StringIO(), io.StringIO()
 
@@ -81,10 +85,10 @@ class LaunchdTests(unittest.TestCase):
             self.fake.expect(PRINT, answer)
 
     def expect_loading(self) -> None:
-        """Queue a clean install: bootout, absent, bootstrap, loaded."""
+        """Queue a clean install: bootout, absent, enable, bootstrap, loaded."""
         self.fake.expect(BOOTOUT, OK)
         self.expect_reads(ABSENT)
-        self.fake.expect(self.bootstrap(), OK)
+        self.fake.expect(SWITCH_ON, OK).expect(self.bootstrap(), OK)
         self.expect_reads(LOADED)
 
     def _install(
@@ -129,11 +133,26 @@ class LaunchdTests(unittest.TestCase):
         # No Weekday: launchd reads that as every day.
         self.assertEqual(plist["StartCalendarInterval"], {"Hour": 6, "Minute": 0})
         self.assertIs(plist["RunAtLoad"], True)
+        # Standard on purpose: Background starves its timed calls on a heavily loaded Mac.
+        self.assertNotIn("ProcessType", plist)
         self.assertEqual(
             plist["EnvironmentVariables"]["PATH"], "/opt/fixture-git/bin:/usr/bin:/bin"
         )
         logs = os_schedule_gen.logs_dir(self.spec.state_base)
         self.assertEqual(Path(plist["StandardErrorPath"]).parent, logs)
+
+    def _plist_with_fstab(self, fstab_text: str) -> "dict[str, str]":
+        """The plist's environment for a spec whose fstab holds *fstab_text*."""
+        fstab = self.home / "fstab"
+        fstab.write_text(fstab_text, encoding="utf-8", newline="\n")
+        plist = plistlib.loads(bl.render_plist(replace(self.spec, fstab=fstab)))
+        environment: "dict[str, str]" = plist["EnvironmentVariables"]
+        return environment
+
+    def test_the_plist_has_no_tmpdir_when_the_fstab_does_not_name_it(self) -> None:
+        other = self.home / "workspace_files" / "worktrees"
+        environment = self._plist_with_fstab(f"UUID=0000-1111 {other} apfs rw\n")
+        self.assertNotIn("TMPDIR", environment)
 
     def test_a_named_repository_follows_the_agent_args_and_none_adds_nothing(
         self,
@@ -164,7 +183,7 @@ class LaunchdTests(unittest.TestCase):
             self.home / "Library" / "LaunchAgents" / f"{bl.LABEL}.plist",
         )
 
-    def test_agent_state_is_one_bounded_print_of_bin_launchctl(self) -> None:
+    def test_agent_reading_is_one_bounded_print_of_bin_launchctl(self) -> None:
         answers: "dict[str, tuple[Answer, str]]" = {
             "loaded": (LOADED, AGENT_LOADED),
             "absent": (ABSENT, AGENT_ABSENT),
@@ -175,7 +194,7 @@ class LaunchdTests(unittest.TestCase):
         for name, (answer, expected) in answers.items():
             with self.subTest(name):
                 fake = FakeLaunchctl(self).expect(PRINT, answer)
-                self.assertEqual(bl.agent_state(fake.ctl()), expected)
+                self.assertEqual(bl.agent_reading(fake.ctl()).state, expected)
                 self.assertEqual(fake.calls, [PRINT])
                 self.assertEqual(fake.timeouts, [launchd_agent.LAUNCHCTL_TIMEOUT_S])
 
@@ -200,7 +219,7 @@ class LaunchdTests(unittest.TestCase):
         self.assertEqual((ctl.uid, ctl.clock()), (UID, 7.0))
         ctl.sleep(0.5)
         self.assertEqual(slept, ["s"])
-        states = [bl.agent_state(ctl) for _ in range(5)]
+        states = [bl.agent_reading(ctl).state for _ in range(5)]
         self.assertEqual(
             states,
             [AGENT_LOADED, AGENT_ABSENT, AGENT_UNKNOWN, AGENT_UNKNOWN, AGENT_UNKNOWN],
@@ -213,8 +232,10 @@ class LaunchdTests(unittest.TestCase):
         printed = self.out.getvalue()
         self.assertIn(bl.LABEL, printed)
         self.assertIn(bl.render_plist(self.spec).decode("utf-8"), printed)
-        self.assertIn(f"  {shlex.join(BOOTOUT)}", printed)
-        self.assertIn(f"  {shlex.join(self.bootstrap())}", printed)
+        plan = [line.strip() for line in printed.splitlines() if line[:2] == "  "]
+        self.assertEqual(
+            plan, [shlex.join(argv) for argv in (BOOTOUT, SWITCH_ON, self.bootstrap())]
+        )
         self.assertFalse(bl.plist_path(self.home).exists())
         self.assertFalse(self.spec.state_base.exists())
         self.assertEqual(self.fake.calls, [])
@@ -232,10 +253,12 @@ class LaunchdTests(unittest.TestCase):
                 seen: list[bool] = []
                 self.fake.before_each = lambda: seen.append(target.exists())
                 self.fake.expect(BOOTOUT, bootout).expect(PRINT, ABSENT)
-                self.fake.expect(self.bootstrap(home), OK).expect(PRINT, LOADED)
+                self.fake.expect(SWITCH_ON, OK).expect(self.bootstrap(home), OK).expect(
+                    PRINT, LOADED
+                )
                 self.assertEqual(self._install(spec=spec), 0, self.err.getvalue())
                 self.assertEqual(self.fake.script, [])
-                self.assertEqual(seen, [True] * 4)
+                self.assertEqual(seen, [True] * 5)
                 self.assertEqual(
                     set(self.fake.timeouts), {launchd_agent.LAUNCHCTL_TIMEOUT_S}
                 )
@@ -268,7 +291,9 @@ class LaunchdTests(unittest.TestCase):
         # Reinstalling while the old agent still tears down: print already says absent, and
         # bootstrap fails with an I/O error that the next reads of launchd's state outlast.
         self.fake.expect(BOOTOUT, OK).expect(PRINT, ABSENT)
-        self.fake.expect(self.bootstrap(), (5, "", "Input/output error"))
+        self.fake.expect(SWITCH_ON, OK).expect(
+            self.bootstrap(), (5, "", "Input/output error")
+        )
         self.expect_reads(ABSENT)
         self.expect_reads(LOADED)
         self.assertEqual(self._install(), 0, self.err.getvalue())
@@ -292,7 +317,7 @@ class LaunchdTests(unittest.TestCase):
                 self.fake = FakeLaunchctl(self).expect(BOOTOUT, OK)
                 if after_bootstrap:
                     self.expect_reads(ABSENT)
-                    self.fake.expect(self.bootstrap(), OK)
+                    self.fake.expect(SWITCH_ON, OK).expect(self.bootstrap(), OK)
                 self.expect_reads(UNKNOWN)
                 self.assertEqual(self._install(), 2)
                 self.assertEqual(self.fake.sleeps, [])
@@ -304,7 +329,9 @@ class LaunchdTests(unittest.TestCase):
 
     def test_a_bootstrap_that_fails_and_never_loads_names_its_failure(self) -> None:
         self.fake.expect(BOOTOUT, OK).expect(PRINT, ABSENT)
-        self.fake.expect(self.bootstrap(), (5, "", "fixture bootstrap error\n"))
+        self.fake.expect(SWITCH_ON, OK).expect(
+            self.bootstrap(), (5, "", "fixture bootstrap error\n")
+        )
         self.expect_reads(ABSENT, READS_PAST_THE_DEADLINE)
         self.assertEqual(self._install(), 2)
         self.assert_one_error(

@@ -6,7 +6,7 @@ the decomposition honest: the alternative is near-copies that drift, and a drift
 copy fails in whichever suite touches it first, pointing at the wrong subject.
 
 Every helper is PUBLIC. A leading underscore would claim these are private to one
-module, which stopped being true the moment a second suite imported them.
+module, which is untrue as soon as a second suite imports them.
 """
 
 from __future__ import annotations
@@ -102,3 +102,18 @@ ABSENT = (113, "", "Could not find service in domain\n")
 
 
 OK = (0, "", "")
+
+
+#: The override listing for the fake uid's GUI domain, and the two switches on LABEL.
+PRINT_DISABLED = [launchd_agent.LAUNCHCTL, "print-disabled", f"gui/{UID}"]
+
+
+DISABLE = [launchd_agent.LAUNCHCTL, "disable", TARGET]
+
+
+ENABLE = [launchd_agent.LAUNCHCTL, "enable", TARGET]
+
+
+def disabled_listing(value: str) -> tuple[int, str, str]:
+    """A print-disabled answer naming LABEL with *value* (enabled, disabled, true, false)."""
+    return (0, f'disabled services = {{\n\t"{LABEL}" => {value}\n}}\n', "")

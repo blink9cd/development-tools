@@ -44,9 +44,9 @@ pgrep -fl gc_child.py || echo 'no survivor'
 
 Expected: `killed`, then `no survivor`. Three seconds is only for a person to wait by; on a loaded
 machine the nested pair may not have started yet, in which case there was nothing to test, so
-run it again. Before the kill walked nested sessions, `pgrep` listed a surviving `gc_child.py`
-here, and its grandchild survived beside it unnamed: a bare `python -c` loop, which that pattern
-does not match. Both had to be killed by hand.
+run it again. A kill that did not walk nested sessions would leave `pgrep` listing a surviving
+`gc_child.py` here, and its grandchild surviving beside it unnamed: a bare `python -c` loop,
+which that pattern does not match. Both would then need killing by hand.
 
 ## The unfixed path: for contrast, and be ready to interrupt it
 
@@ -79,3 +79,20 @@ python -c "import subprocess; print(subprocess.run(['tasklist','/FI','IMAGENAME 
 
 The fixed path needs no cleanup: its tree kill takes the grandchild with it, which the live test
 asserts.
+
+## A memory bound: the tree is killed past its limit
+
+`alloc_child.py` allocates and writes memory in chunks (`--chunk-mib`, up to `--total-mib`),
+printing a line per chunk, and can hold it (`--hold-seconds`) and record its pid
+(`--pid-file`). `tests/test_memory_limit.py` drives it. On macOS or Linux, cap it far below
+what it asks for:
+
+```bash
+python -c "import sys; sys.path.insert(0, 'bounded_run'); import bounded_run
+try: bounded_run.run_bounded([sys.executable, 'bounded_run/samples/alloc_child.py', '--total-mib', '2048'], timeout=120, memory_limit=256 * 2**20)
+except bounded_run.MemoryLimitExceeded as e: print('killed at %d MiB' % (e.peak // 2**20))"
+```
+
+Expected: `killed at 267 MiB` or thereabouts, well under a second in: past the 256 MiB limit by
+what the child allocated between two polls. Raise `memory_limit` above 2048 MiB and the same
+run returns a `CompletedProcess` whose stdout ends in `done`.

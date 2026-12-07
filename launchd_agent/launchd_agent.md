@@ -30,13 +30,23 @@ for the common always-running case.
 | `agent_state(ctl, label)` | one `launchctl print`, read as an `AgentState` |
 | `ServicePrint` | one `launchctl print`: its state, its stdout when loaded, and why when unknown |
 | `print_service(ctl, label)` | one `launchctl print`, kept whole |
+| `print_fields(stdout)` · `PrintFields` | a loaded print's `state`, `last exit code`, `last terminating signal`, `pid`, and `runs`, each None when absent: the one reader of that text |
+| `lwcr_key(stdout)` · `LwcrKey` | what a loaded print's LWCR block keys on: `NONE`, `CDHASH`, `SIGNING_IDENTITY` or `OTHER` |
+| `lwcr_needs_attention(reading)` · `LWCR_CDHASH_REASON` | true only for a loaded agent keyed on its program's cdhash, and the one reason line a status adds for it |
 | `wait_for(ctl, label, wanted, deadline_s)` | poll until launchd reports `wanted` |
-| `install_agent(ctl, label=, plist_path=, plist=)` | write, replace and confirm loaded |
+| `install_agent(ctl, label=, plist_path=, plist=)` | write, replace, and confirm loaded |
 | `uninstall_agent(ctl, label=, plist_path=)` | unload, confirm absent, then remove the plist |
 | `stop_agent(ctl, label=)` | unload and confirm absent, keeping the plist |
+| `parse_disabled(text)` | each label `launchctl print-disabled` lists, mapped to whether it is disabled |
+| `is_disabled(ctl, label)` | one `print-disabled` read: whether launchd's override record has the agent switched off |
+| `disable_agent(ctl, label=, deadline_s=, unload=True)` | switch off, unload and confirm absent unless `unload=False`, then confirm disabled; the plist stays |
+| `enable_agent(ctl, label=, plist_path=, deadline_s=)` | switch on, load the installed plist unless loaded, and confirm loaded and enabled |
+| `installed_plist(path)` | the installed plist as a dict, or None when none is installed |
+| `parse_daily_at(text)` | a config's `"HH:MM"` as a `StartCalendarInterval` dict; `ValueError` otherwise |
 | `kickstart_argv(uid, label)` | the command that starts the agent now; never run here |
 | `build_keepalive_plist(...)` | the plist of an agent launchd keeps running, under a restart policy |
 | `KEEP_ALIVE_ALWAYS` · `RESTART_AFTER_FAILURE` | the two restart policies: after every exit, or only after a failed one |
+| `PROCESS_TYPES` · `PROCESS_TYPE_BACKGROUND` · `PROCESS_TYPE_STANDARD` · `PROCESS_TYPE_INTERACTIVE` | the `ProcessType` values launchd documents, the default, the one for a server others wait on, and the one for an app a person clicks |
 | `real_launchctl()` | the real host seam: `run_bounded`, `os.getuid()` and real time |
 
 ## The sequence, and why each wait exists
@@ -56,10 +66,13 @@ deadline. A wait that reaches its deadline says which state it still read:
 2. Runs `bootout` on the target, ignoring its exit: a first install has nothing to boot out.
 3. Waits for absent. `bootout` is not instantaneous, and a bootstrap of the same label while
    the old instance is still tearing down fails or races it.
-4. Runs `bootstrap gui/<uid> <plist_path>`, ignoring its exit too: one racing the old
+4. Runs `enable` on the target, ignoring its exit: installing means on. A label switched
+   off in launchd's override record is never loaded however often it is bootstrapped, so
+   install clears that override; on an enabled label it is a no-op.
+5. Runs `bootstrap gui/<uid> <plist_path>`, ignoring its exit too: one racing the old
    instance's teardown can exit non-zero (an I/O error) while launchd goes on to load the
    agent.
-5. Waits for loaded. This read-back is the confirmation; the exit codes above are not.
+6. Waits for loaded. This read-back is the confirmation; the exit codes above are not.
    When the agent never loads and bootstrap had exited non-zero, the error adds
    `launchctl bootstrap failed (exit N): <first line of stderr, else stdout>`, so a
    malformed plist or a bad program path says why rather than only `still absent`.
@@ -94,14 +107,15 @@ not launchd:
   already unloaded; only the stale plist remains.
 
 `build_keepalive_plist` sets `RunAtLoad` and `KeepAlive`, a `ThrottleInterval` of 10 seconds
-so a crashing agent is not restarted in a tight loop, `ProcessType` `Background`, the two log
-paths, and the agent's whole `PATH`, since launchd's own is minimal. launchd opens the log
-paths at spawn and does not create their folder, so the caller creates it. It refuses a label
-that `os_schedule_gen.launchd_plist_path` would refuse, by calling it, so a label cannot name
-a file outside `~/Library/LaunchAgents`. `service_target` applies the same rule, and every
-verb builds its target through it, so a label with a `/`, which would name another service
-target, or a leading `-`, which `launchctl` would read as an option, is refused with
-`ValueError` before `launchctl` runs, and before `install_agent` writes the plist.
+so a crashing agent is not restarted in a tight loop, a `ProcessType` (`Background` unless
+`process_type` says otherwise), the two log paths, and the agent's whole `PATH`, since
+launchd's own is minimal. launchd opens the log paths at spawn and does not create their
+folder, so the caller creates it. It refuses a label that `os_schedule_gen.launchd_plist_path`
+would refuse, by calling it, so a label cannot name a file outside `~/Library/LaunchAgents`.
+`service_target` applies the same rule, and every verb builds its target through it, so a
+label with a `/`, which would name another service target, or a leading `-`, which
+`launchctl` would read as an option, is refused with `ValueError` before `launchctl` runs,
+and before `install_agent` writes the plist.
 
 Its `keep_alive` argument is the restart policy, `KEEP_ALIVE_ALWAYS` (`KeepAlive` `true`) by
 default: launchd restarts the agent after every exit, a clean one included, which suits a
@@ -111,6 +125,104 @@ and leaves it loaded but stopped after exit 0, until its next load. Under plain 
 agent that cannot recover from a failure (a folder it may not use, say) is restarted every
 throttle interval forever, each start appending to its error log, which launchd never
 rotates; under `RESTART_AFTER_FAILURE` it ends that loop by exiting 0.
+
+Its `environment` argument holds further variables for the agent, written into
+`EnvironmentVariables` beside `PATH`: a Python agent run by an interpreter outside its
+virtual environment, say, passes `PYTHONPATH`. It is empty by default, so every caller
+written before the option keeps its plist. It may not name `PATH`, which `path_value` alone
+sets; one that does is a `ValueError`. An empty `path_value` writes no `PATH` at all, so
+launchd's own stands rather than a blanked one. The merge is
+`os_schedule_gen.launchd_environment`, the one that tool's own launchd plists use, so the two
+cannot disagree.
+
+Its `apps` argument names the app the agent belongs to, written as
+`AssociatedBundleIdentifiers` so Login Items lists the agent under that app's row. It is
+empty by default, which writes no key, so every caller written before the option keeps its
+plist. `ASSOCIATED_KEY`, `NO_APPS` and `associated_entry` are re-exported from
+`os_schedule_gen`, whose own plist builder takes the same `apps`.
+
+Its `process_type` argument is the plist's `ProcessType`, `PROCESS_TYPE_BACKGROUND` by
+default, so every caller written before the option keeps its plist. launchd may throttle a
+`Background` job's CPU and I/O, which suits work nobody waits on, such as a nightly job.
+A server other programs wait on passes `PROCESS_TYPE_STANDARD`: on a busy machine a
+`Background` server can be starved for seconds at a time, long enough for its clients'
+checks to call it down. An app a person clicks passes `PROCESS_TYPE_INTERACTIVE`, which
+gets the limits an app gets. A value outside `PROCESS_TYPES` (`Background`, `Standard`,
+`Adaptive`, `Interactive`, the four launchd.plist(5) documents, spelled exactly) is a
+`ValueError`, so a misspelled value never reaches a plist.
+
+`print_fields` reads what a loaded agent's `launchctl print` says of its process: the
+top-level `state`, `last exit code`, `last terminating signal`, `pid`, and `runs`, each None
+when absent. A number field reads the number its value starts with, so `78: EX_CONFIG` is
+78, and one that starts with none (`(never exited)`) is None. Only fields one tab deep
+count, the first of a repeated key winning; a nested block's are deeper and never the
+agent's own. It is meant as the one reader of that text, so a caller builds on it rather
+than parsing the print again. The print's text is not a documented format, so a caller treats a None as
+no signal, never as a fault; the print's exit code, read by `print_service`, remains the
+documented answer to whether the agent is loaded.
+
+## The LWCR classifier
+
+launchd records a launch constraint, the LWCR block of `launchctl print`, for each agent's
+program. Keyed on the program's cdhash (the shape an agent running a Homebrew interpreter
+gets), the agent dies at its next launch once that binary changes, which an interpreter
+upgrade does; keyed on a signing identifier and a team identifier, it survives a rebuild by
+the same identity. `lwcr_key` reads which, and `lwcr_needs_attention` turns it into the flag a
+status reports with `LWCR_CDHASH_REASON`. The remedy is a program that keeps one signing
+identity across upgrades, such as a signed launcher that starts the interpreter.
+
+The block opens at the top-level line `\tLWCR = {` and runs to the next line equal to `\t}`.
+Its keys are the `"<key>" =>` lines three tabs deep under `\t\t"reqs" => {`. A `cdhash` key
+wins over anything beside it. A `cdhash` nested deeper, under an operator, wins too when an
+`$and` holds it and no `$or` or `$not` appears anywhere in `reqs`: an `$and`'s branches all
+hold, while another branch of an `$or` may hold without the cdhash, and a `$not` inverts it,
+so either could let the agent survive an upgrade and is read as `OTHER`, never a false
+`CDHASH`. A cdhash under an `$and` beside an unrelated `$or` is therefore missed, the safe
+side of the line. Top-level `signing-identifier` with `team-identifier` is
+`SIGNING_IDENTITY`; any other keys, none, or a block the print never closes are `OTHER`; no
+block at all is `NONE`. Only the first block counts. An unknown or absent reading never needs
+attention, since its stdout describes no program. Like `print_fields`, this reads an
+undocumented format, so a print that changes shape reads as `NONE` or `OTHER`, never as a
+false `CDHASH`.
+
+## Switching an agent off and on
+
+`launchctl disable` and `enable` write launchd's own override record for a label, which
+outlives a login and a reboot: a disabled agent stays unloaded however often its plist is
+bootstrapped, and nothing is deleted, so switching it back on needs no reinstall. An install
+clears the override (its `enable` step), so `install_agent` also switches the agent back on. Neither
+verb's exit code is trusted alone; each switch is read back from `print-disabled`, through
+`is_disabled`, and polled every `POLL_S` until it reads as wanted or `deadline_s` passes,
+which is a `LaunchdError`, as a `wait_for` that never settles is.
+
+- **`disable_agent`** runs `disable`, then, by default, `stop_agent`'s bootout and wait for
+  absent, then confirms the override reads disabled. **An agent disabling itself passes
+  `unload=False`:** a bootout would kill the very process waiting to confirm it, so it is
+  only marked, and stays loaded until its current run ends.
+- **`enable_agent`** refuses, before launchctl runs, a label with no installed plist at
+  `plist_path`: enabling is not installing. It runs `enable`, bootstraps the plist only when
+  the agent is not already loaded (bootstrap's exit unread, as in `install_agent`), waits for
+  loaded, and confirms the override reads enabled.
+- **`parse_disabled`** reads both spellings launchd has printed across macOS releases,
+  `=> disabled` / `=> enabled` and `=> true` / `=> false`, and skips any other word rather
+  than guessing it. A label the listing does not name is enabled, launchd's default.
+- **`parse_daily_at`** turns a config's daily time, two-digit `HH:MM` on a 24-hour clock,
+  into the plist's `{"Hour": h, "Minute": m}`; anything else, a trailing space or newline
+  included, is a `ValueError`. **`installed_plist`** reads what is installed now, so a
+  caller can compare it with what its config would write; a file plistlib cannot parse is
+  a `LaunchdError` naming it, since a corrupt plist is not an absent one. That covers the
+  errors plistlib lets through unwrapped as well as its own (`_PLIST_PARSE_ERRORS`: a value
+  or date no number or calendar holds, a close with nothing open, an XML declaration
+  naming an encoding Python does not know, an older plistlib's raw
+  binary-parser errors, and a nesting too deep to recurse), so no corrupt file reaches a
+  caller as a traceback.
+
+The text readers (`print_fields`, `lwcr_key`, `parse_disabled`, `parse_daily_at`) live in the
+private `src/launchd_text.py`, and `build_keepalive_plist` with its restart and
+`ProcessType` policies in `src/launchd_plist.py`. This module puts `src/` on `sys.path` and
+re-exports every public name, so callers import each from `launchd_agent`. A caller
+type-checked from another folder therefore needs this folder's `src/` in its `mypy_path`
+beside the folder itself.
 
 ## Using it
 
@@ -156,14 +268,19 @@ parent, trying each as `<ancestor>/<name>`, and appends the nearest folder holdi
 
 ## Tests
 
-The suites in `tests/` (`test_launchd_reading.py`, `test_launchd_lifecycle.py`, run through the
+The suites in `tests/` (`test_launchd_reading.py`, `test_launchd_lifecycle.py`,
+`test_launchd_lwcr.py`, `test_launchd_switch.py`, run through the
 `test_launchd_agent.py` aggregator) script launchd with a fake whose `run` answers each expected
 argv from a queue and fails the test on any other, so each test pins the order of the calls
 and that nothing else ran. A fake clock advances only when the library sleeps. Temporary
 folders stand in for `~/Library/LaunchAgents`, so the suite never touches the real launchd.
+The LWCR suite reads `tests/lwcr_prints/`, one print per class built to the real format, with
+a fake uid, `$HOME` tokens and a fake team id.
 
 One live test installs `local.launchd-agent.selftest` running `/usr/bin/true` from a temporary
-folder, reads it loaded, uninstalls it and reads it absent. It mutates the real launchd, so it
+folder, reads it loaded, disables it and reads it disabled and absent, enables it and reads
+it loaded and enabled, then resets the override to enabled, uninstalls it and reads it absent.
+It mutates the real launchd, so it
 is skipped unless the owner opts in with `LAUNCHD_AGENT_LIVE=1`, on macOS:
 
 ```bash

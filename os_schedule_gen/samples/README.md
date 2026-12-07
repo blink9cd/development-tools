@@ -16,7 +16,7 @@ Run it from the tool's own folder, the one holding `os_schedule_gen.py` and this
 ```bash
 tool="$PWD/os_schedule_gen.py"
 samples="$PWD/samples"
-scratch="$(mktemp -d)"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/os_schedule_gen.XXXXXX")"
 mkdir "$scratch/weekly" "$scratch/daily"
 
 python "$tool" --name weekly-backup --day Sunday --time 03:15 \

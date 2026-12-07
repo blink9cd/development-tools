@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Aggregator for launchd_agent's grouped suites -- bare-runnable, 100% branch.
+"""Aggregator for launchd_agent's grouped suites: bare-runnable, 100% branch.
 
 This file holds no tests of its own beyond its guards. The real suites live in the sibling
-``tests/`` directory, grouped by concern, because one file holding them all grew too long to
-review, and a long suite is split rather than compressed -- squeezing a suite to fit a line
-cap trades reviewability for a mechanical measurement, which is the opposite of what the cap is
-for. This file is the ``test_<folder>.py`` aggregator that pairs the grouped suites with the
-module they test, so a runner pairing a suite with its subject by name finds them.
+``tests/`` directory, grouped by concern, because one file holding them all would be too long
+to review. This file is the ``test_<folder>.py`` aggregator that pairs the grouped suites
+with the module they test, so a runner pairing a suite with its subject by name finds them.
 
 Entry point assumptions: run bare, or under a test runner that runs it from this folder with
-coverage scoped to ``launchd_agent``. Both put this directory on ``sys.path``; the insert below makes
-that explicit rather than inherited, so the aggregator also works from another directory.
+coverage scoped to ``launchd_agent``. Both put this directory on ``sys.path``; the insert
+below makes that explicit rather than inherited, so the aggregator also works from another directory.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ sys.path.insert(0, str(_HERE))
 # What each grouped file must yield, floored SEPARATELY rather than as one combined total.
 # The guard exists because an empty or half-failed discovery is otherwise a PASSING run:
 # "no tests ran" and "every test passed" are the same exit code, and nothing else in the
-# gate distinguishes them. One combined floor decays by growth, though -- once the suite
+# gate distinguishes them. One combined floor decays by growth, though: once the suite
 # exceeds it by more than the smallest file holds, that file can be lost whole while the
 # total still clears the floor, and the guard goes on passing while gating nothing. A
 # per-file floor closes that by construction, and the key-set comparison below means a file
@@ -36,19 +34,21 @@ sys.path.insert(0, str(_HERE))
 # itself and pass for an empty suite, which is the defect this guard exists to catch.
 _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_launchd_lifecycle.py": 18,
-    "test_launchd_reading.py": 23,
+    "test_launchd_lwcr.py": 11,
+    "test_launchd_reading.py": 33,
+    "test_launchd_switch.py": 26,
 }
 
 # This module's OWN tests: the guards below, which are the only reason the file exists.
 # Kept apart from the grouped floors rather than summed into one total. A combined number
 # carries the grouped suites' growth as slack, and these guards are small enough to vanish
-# inside it -- two added grouped tests would buy the silent deletion of both. Counted
+# inside it: two added grouped tests would buy the silent deletion of both. Counted
 # apart, no amount of grouped growth pays for a deleted guard.
 #
 # Restated, not counted off the class below: a count taken from that class falls by one
 # when a guard is deleted, so it would pass for exactly the deletion it exists to catch.
-# Exact rather than a floor, for the same reason the total was dropped -- under ``>=`` an
-# added guard becomes room a later deletion can hide in.
+# Exact rather than a floor, for the same reason there is no combined total: under ``>=``
+# an added guard becomes room a later deletion can hide in.
 _OWN_GUARD_TESTS = 2
 
 
@@ -66,10 +66,10 @@ def _grouped_suite() -> unittest.TestSuite:
 def _tests_by_module(suite: unittest.TestSuite) -> dict[str, int]:
     """Flatten a (possibly nested) suite into a per-file test count.
 
-    ``discover`` returns a suite of suites -- one layer per directory or module it walked
-    -- so this recurses rather than assuming a fixed depth, and keeps working if that
+    ``discover`` returns a suite of suites (one layer per directory or module it walked),
+    so this recurses rather than assuming a fixed depth, and keeps working if that
     internal shape ever changes. Each leaf's ``__module__`` becomes a ``<name>.py`` key,
-    matching ``_MIN_TESTS_BY_FILE`` -- and, for this module's own tests, ``__name__``.
+    matching ``_MIN_TESTS_BY_FILE`` and, for this module's own tests, ``__name__``.
     """
     counts: dict[str, int] = {}
     for item in suite:
@@ -83,7 +83,7 @@ def _tests_by_module(suite: unittest.TestSuite) -> dict[str, int]:
 
 
 class GroupedSuiteDiscoveryTest(unittest.TestCase):
-    """Fail loudly when a grouped suite is lost -- or when a guard in here is."""
+    """Fail loudly when a grouped suite is lost, or when a guard in here is."""
 
     def test_module_load_includes_the_grouped_suites(self) -> None:
         """Guards the ``load_tests`` WIRING, which a discovery-based check cannot see.
@@ -96,8 +96,8 @@ class GroupedSuiteDiscoveryTest(unittest.TestCase):
 
         The two populations are counted APART, never summed: a single total carries the
         grouped suites' growth as slack, and a deleted guard here disappears into it.
-        ``__name__`` is what separates them, and it holds under both invocations --
-        ``__main__`` when run bare, the module name under a runner -- because a class
+        ``__name__`` is what separates them, and it holds under both invocations
+        (``__main__`` when run bare, the module name under a runner) because a class
         takes its ``__module__`` from the module that defines it.
         """
         loaded = _tests_by_module(
@@ -130,8 +130,8 @@ class GroupedSuiteDiscoveryTest(unittest.TestCase):
         found_by_file = _tests_by_module(_grouped_suite())
         # Compared as full key SETS, both ways: a new file with no entry here would
         # otherwise be silently unfloored, its whole-file loss caught only by the combined
-        # total, which a gain elsewhere can mask. An unmapped new file -- or a mapped file
-        # that no longer exists -- fails here, before any count is compared.
+        # total, which a gain elsewhere can mask. An unmapped new file, or a mapped file
+        # that no longer exists, fails here, before any count is compared.
         self.assertEqual(
             found_by_file.keys(),
             _MIN_TESTS_BY_FILE.keys(),

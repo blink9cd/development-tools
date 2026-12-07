@@ -54,14 +54,15 @@ _PYPROJECT = _BASE / "pyproject.toml"
 
 # The regression seed for the parser's RecursionError, far past the 1,001 segments
 # measured to raise it: generation will not reach ten thousand levels alone. Only the
-# dotted key is seeded here, and the nested arrays and inline tables stay in
-# test_hostile_input. Those two overflow the real stack, and Hypothesis times the
-# collector through a ``gc`` callback; a collection at the bottom of that stack fails
-# inside the callback and prints "Exception ignored" over the run. Hypothesis registers
-# that callback when the first property runs and leaves it registered for the rest of
-# the process, so the example suite's deep-array tests are free of the noise only
-# because they run first: discovery loads test_hostile_input before this file.
-# The parser counts a key's segments instead and raises without recursing.
+# dotted key is seeded here, because the parser counts a key's segments and raises
+# without recursing, so it never overflows the real stack. The nested arrays and
+# inline tables stay in test_hostile_input. Those two overflow the real stack, and
+# Hypothesis times the collector through a ``gc`` callback; a collection at the bottom
+# of that stack fails inside the callback and prints "Exception ignored" over the run.
+# Hypothesis registers that callback when the first property runs and leaves it
+# registered for the rest of the process, so the example suite's deep-array tests are
+# free of the noise only because they run first: discovery loads test_hostile_input
+# before this file.
 _DEEP_DOTTED_KEY = ".".join(["a"] * 10_000) + " = 1\n"
 
 #: Fragments TOML is built from, mixed into arbitrary text so generated documents get

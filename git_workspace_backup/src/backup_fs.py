@@ -143,8 +143,11 @@ else:  # pragma: only-on posix
     #: out of the root. Read by getattr: typeshed declares it for darwin alone, and an
     #: interpreter without it falls back to guarding only the last component.
     _NO_SYMLINK_COMPONENT: int = getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW)
-    #: O_NONBLOCK keeps open() on a swapped-in FIFO from waiting forever for a writer.
-    _OPEN_MEMBER = os.O_RDONLY | _NO_SYMLINK_COMPONENT | os.O_NONBLOCK
+    #: O_NONBLOCK keeps open() on a swapped-in FIFO from waiting forever for a writer, and
+    #: O_NOCTTY keeps a swapped-in terminal device from becoming this process's controlling tty.
+    _OPEN_MEMBER = (
+        os.O_RDONLY | _NO_SYMLINK_COMPONENT | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0)
+    )
     #: The root is configuration, so it alone is opened following links.
     _OPEN_ROOT = os.O_RDONLY | os.O_DIRECTORY
 

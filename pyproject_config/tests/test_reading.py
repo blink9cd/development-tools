@@ -8,11 +8,10 @@ where the consuming gate would keep reporting PASS:
 
 * **The table name is a parameter, not a constant.** A reader generalized from one
   gate's config layer fails by keeping a hardcoded table name that happens to match
-  that first consumer. Both
-  readers are therefore made to read two different tables out of one document and
-  required to give different answers: an implementation that ignored ``table=``
-  and always read the first consumer's own table would pass a single-table test
-  forever.
+  that first consumer. Both readers are therefore made to read two different tables
+  out of one document and required to give different answers: an implementation
+  that ignored ``table=`` and always read the first consumer's own table would pass
+  a single-table test forever.
 * **Absence is empty; malformed is fatal.** A missing pyproject, a missing table
   and a missing key are all legitimately "no config" and must yield an empty
   result. A file that cannot be parsed, or a key holding something that is not a
@@ -253,7 +252,7 @@ class ReadPathListsTest(unittest.TestCase):
         self.assertEqual(lists["allow"], [(deep / "near").resolve()])
 
     def test_ancestor_pyproject_is_found_when_the_start_dir_has_none(self) -> None:
-        """The `continue` arm of the walk: skip a dir with no pyproject, keep climbing."""
+        """The walk climbs past a folder with no pyproject to an ancestor's."""
         base = Path("/proj").resolve()
         lists = pc.read_path_lists(
             Path("/proj/a/b/c"),

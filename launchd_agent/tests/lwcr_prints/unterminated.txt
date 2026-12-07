@@ -1,0 +1,24 @@
+gui/600/local.example.agent = {
+	active count = 0
+	path = $HOME/Library/LaunchAgents/local.example.agent.plist
+	type = LaunchAgent
+	state = not running
+
+	program = $HOME/project/.venv/bin/python
+	arguments = {
+		$HOME/project/.venv/bin/python
+		$HOME/project/tools/example/example.py
+		--mode
+		run
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	LWCR = {
+		"reqs" => {
+			"cdhash" => {
+				"$in" => [
+					0 = 				]
+			}

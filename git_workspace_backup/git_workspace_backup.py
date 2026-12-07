@@ -53,6 +53,7 @@ import os_schedule_gen  # noqa: E402 - same bootstrap
 import stdio_utf8  # noqa: E402 - same bootstrap
 
 import backup_launchd  # noqa: E402 - a private src/ module; same bootstrap
+import backup_launcher  # noqa: E402 - same bootstrap
 import backup_notify  # noqa: E402 - same bootstrap
 import backup_status  # noqa: E402 - same bootstrap
 from backup_checkout import (  # noqa: E402 - same bootstrap
@@ -152,11 +153,13 @@ class Host:
     waiter: backup_launchd.Waiter
     out: TextIO
     err: TextIO
+    #: The fstab install hands backup_launchd.scratch_environment; None reads none.
+    fstab: "Path | None" = None
 
 
 def real_host() -> Host:
     """The Host for this process: home, script, interpreter, platform, uid, host name, streams."""
-    script = Path(__file__).resolve()
+    script = backup_launcher.agent_script(__file__)
     return Host(
         home=Path.home(),
         start=script.parent,
@@ -172,6 +175,7 @@ def real_host() -> Host:
         waiter=backup_launchd.Waiter(),
         out=sys.stdout,
         err=sys.stderr,
+        fstab=backup_launchd.LIVE_FSTAB,
     )
 
 
@@ -300,10 +304,10 @@ def _install_mode(args: argparse.Namespace, host: Host) -> int:
     Every refusal comes before anything is written: a --time that is not HH:MM, a checkout or
     configuration the agent's runs could not use, git missing from PATH, a script inside a
     linked worktree, which a worktree cleanup can later delete from under the agent, and a run
-    in progress. A dry run refuses as a real install does. With --repo, the worktree check is
-    of the script's own folder, which then need not be in any checkout, and the agent is given
-    the resolved primary checkout. The destination, --destination's or the configured one, is
-    pinned into the agent either way.
+    in progress, and a Toolkit Launcher present but not healthy. A dry run refuses as a real
+    install does. With --repo, the worktree check is of the script's own folder, which then
+    need not be in any checkout, and the agent is given the resolved primary checkout. The
+    destination, --destination's or the configured one, is pinned into the agent either way.
     """
     schedule = os_schedule_gen.parse_daily_time(args.time)
     if schedule is None:
@@ -330,6 +334,10 @@ def _install_mode(args: argparse.Namespace, host: Host) -> int:
         git_path=git_path,
         destination=config.destination,
         repo=roots.workspace if named else None,
+        fstab=host.fstab,
+        launcher=backup_launcher.resolve_launcher(
+            host.python, host.script, run=host.run, platform=host.platform
+        ),
     )
     code = backup_launchd.install(
         spec, _launchctl(host), dry_run=bool(args.dry_run), out=host.out, err=host.err
@@ -356,12 +364,13 @@ def _status_mode(args: argparse.Namespace, host: Host) -> int:
     """Judge the destination; the verdict's code, its lines on stdout only when healthy."""
     _guard_state_base(host, create=False)
     _, config = _configured(args, host)
+    agent = backup_launchd.installed_agent_reading(host.home, _launchctl(host))
     try:
         facts = backup_status.gather_facts(
             destination=config.destination,
             state=state_dir_for(_state_base(host), config.destination),
             keep=config.keep,
-            agent=_agent_state(host),
+            agent=agent.state,
             now=host.now(),
             home=host.home,
             run=host.run,
@@ -373,7 +382,8 @@ def _status_mode(args: argparse.Namespace, host: Host) -> int:
     pinned = pinned_destination_problems(
         backup_launchd.plist_path(host.home), config.destination, host.err
     )
-    verdict = backup_status.judge(replace(facts, agent_problems=pinned))
+    problems = (*agent.problems, *pinned)
+    verdict = backup_status.judge(replace(facts, agent_problems=problems))
     stream = host.out if verdict.code == backup_status.EXIT_HEALTHY else host.err
     for line in verdict.lines:
         print(line, file=stream)
@@ -418,16 +428,6 @@ def _checkout_and_config(
     start = repo_start(args.repo, default=host.start, home=host.home)
     named = args.repo is not None
     return checkout_and_config(start, home=host.home, run=host.run, named=named)
-
-
-def _agent_state(host: Host) -> str:
-    """The agent's state as launchd reports it once its plist exists; absent while it does not.
-
-    Without its plist the agent does not load at the next login, whatever launchd holds now.
-    """
-    if not backup_launchd.plist_path(host.home).exists():
-        return backup_status.AGENT_ABSENT
-    return backup_launchd.agent_state(_launchctl(host))
 
 
 def _launchctl(host: Host) -> backup_launchd.Launchctl:

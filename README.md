@@ -102,7 +102,9 @@ today already has a complete snapshot. Until the agent is installed and that run
 its result, status exits 2: it has nothing to judge. Run status once that run has finished:
 install prints the status command to use, carrying both of the agent's pins, `--repo` and
 `--destination`. Status judges the folder its own options or the configuration name, and
-flags it when that folder is not the destination the installed agent has pinned.
+flags it when that folder is not the destination the installed agent has pinned. Before
+restoring a snapshot, set `SNAPSHOT` to that snapshot folder's path and run verify (see
+[Restoring](#restoring)).
 
 There is one agent per account: its launchd label is fixed, so installing for a second
 repository replaces the agent the first install loaded, and backs up only the second. Install

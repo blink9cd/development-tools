@@ -22,6 +22,7 @@ from launchd_agent import AgentState, LaunchdError
 from _launchd_fixtures import (
     ABSENT,
     BOOTOUT,
+    ENABLE,
     FakeLaunchctl,
     LABEL,
     LOADED,
@@ -58,22 +59,30 @@ class InstallAgentTest(unittest.TestCase):
             fake.ctl(), label=LABEL, plist_path=self.plist_path, plist=b"<plist/>"
         )
 
-    def test_runs_the_four_steps_in_order_with_the_plist_written_first(self) -> None:
+    def test_runs_the_five_steps_in_order_with_the_plist_written_first(self) -> None:
         seen: list[bool] = []
         fake = FakeLaunchctl(self)
         fake.before_each = lambda: seen.append(self.plist_path.is_file())
         fake.expect(BOOTOUT, (3, "", "Boot-out failed: 3: No such process\n"))
-        fake.expect(PRINT, ABSENT).expect(self.bootstrap, OK).expect(PRINT, LOADED)
+        fake.expect(PRINT, ABSENT).expect(ENABLE, OK)
+        fake.expect(self.bootstrap, OK).expect(PRINT, LOADED)
         self._install(fake)
-        self.assertEqual([BOOTOUT, PRINT, self.bootstrap, PRINT], fake.calls)
-        self.assertEqual([True] * 4, seen)
+        # Installing means on: the enable clears a switched-off override before the
+        # bootstrap, since launchd never loads a disabled label however it is bootstrapped.
+        self.assertEqual([BOOTOUT, PRINT, ENABLE, self.bootstrap, PRINT], fake.calls)
+        self.assertEqual([True] * 5, seen)
         self.assertEqual(b"<plist/>", self.plist_path.read_bytes())
         if sys.platform != "win32":
             mode = stat.S_IMODE(self.plist_path.stat().st_mode)
             self.assertEqual(0o644, mode)
 
     def test_a_failed_bootstrap_still_succeeds_when_print_reads_loaded(self) -> None:
-        fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(
             self.bootstrap, (5, "", "Bootstrap failed: 5: Input/output error\n")
         )
@@ -83,13 +92,23 @@ class InstallAgentTest(unittest.TestCase):
 
     def test_a_bootout_that_times_out_is_not_the_check(self) -> None:
         timeout = subprocess.TimeoutExpired(BOOTOUT, launchd_agent.LAUNCHCTL_TIMEOUT_S)
-        fake = FakeLaunchctl(self).expect(BOOTOUT, timeout).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, timeout)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(self.bootstrap, OK).expect(PRINT, LOADED)
         self._install(fake)
         self.assertEqual([], fake.script)
 
     def test_an_agent_that_never_loads_fails(self) -> None:
-        fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(self.bootstrap, OK).expect(PRINT, (5, "", "boom\n"))
         with self.assertRaises(LaunchdError) as caught:
             self._install(fake)
@@ -99,7 +118,12 @@ class InstallAgentTest(unittest.TestCase):
     def test_a_failed_bootstrap_that_never_loads_names_its_exit_and_stderr(
         self,
     ) -> None:
-        fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(
             self.bootstrap, (5, "", "Bootstrap failed: 5: Input/output error\n")
         )
@@ -121,7 +145,12 @@ class InstallAgentTest(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, LaunchdError)
 
     def test_a_failed_bootstrap_with_only_stdout_names_stdout(self) -> None:
-        fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(self.bootstrap, (5, "the reason\nmore\n", ""))
         fake.expect(PRINT, (7, "", "boom\n"))
         with self.assertRaises(LaunchdError) as caught:
@@ -132,7 +161,12 @@ class InstallAgentTest(unittest.TestCase):
         self,
     ) -> None:
         timeout = subprocess.TimeoutExpired(self.bootstrap, 10.0)
-        fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, OK)
+        )
         fake.expect(self.bootstrap, timeout).expect(PRINT, (7, "", "boom\n"))
         with self.assertRaises(LaunchdError) as caught:
             self._install(fake)
@@ -263,13 +297,13 @@ class RunSeamTest(unittest.TestCase):
             str(self.plist_path),
         ]
         fake = FakeLaunchctl(self).expect(BOOTOUT, OK).expect(PRINT, ABSENT)
-        fake.expect(bootstrap, self.missing)
+        fake.expect(ENABLE, OK).expect(bootstrap, self.missing)
         with self.assertRaises(LaunchdError) as caught:
             launchd_agent.install_agent(
                 fake.ctl(), label=LABEL, plist_path=self.plist_path, plist=b"<plist/>"
             )
         self.assert_mapped(caught.exception, "bootstrap")
-        self.assertEqual([BOOTOUT, PRINT, bootstrap], fake.calls)
+        self.assertEqual([BOOTOUT, PRINT, ENABLE, bootstrap], fake.calls)
 
 
 @unittest.skipUnless(
@@ -277,7 +311,7 @@ class RunSeamTest(unittest.TestCase):
     "set LAUNCHD_AGENT_LIVE=1 on macOS: it installs a real LaunchAgent",
 )
 class LiveLaunchdTest(unittest.TestCase):  # pragma: no cover - the owner's opt-in only
-    """Install, read, uninstall and read a real agent in this account's GUI domain."""
+    """Install, switch off and on, and uninstall a real agent in this account's GUI domain."""
 
     def test_install_then_uninstall_reads_back(self) -> None:
         ctl = launchd_agent.real_launchctl()
@@ -298,11 +332,31 @@ class LiveLaunchdTest(unittest.TestCase):  # pragma: no cover - the owner's opt-
                 self.assertIs(
                     AgentState.LOADED, launchd_agent.agent_state(ctl, _LIVE_LABEL)
                 )
+                self._switch_off_then_on(ctl, plist_path)
             finally:
-                launchd_agent.uninstall_agent(
-                    ctl, label=_LIVE_LABEL, plist_path=plist_path
-                )
+                # An override outlives the agent, so it is reset to enabled before the
+                # uninstall. Nested, so an enable that raises can never skip the uninstall
+                # and leave a real kept-alive agent loaded.
+                target = launchd_agent.service_target(ctl.uid, _LIVE_LABEL)
+                enable = [launchd_agent.LAUNCHCTL, "enable", target]
+                try:
+                    ctl.run(enable, launchd_agent.LAUNCHCTL_TIMEOUT_S)
+                finally:
+                    launchd_agent.uninstall_agent(
+                        ctl, label=_LIVE_LABEL, plist_path=plist_path
+                    )
             self.assertIs(
                 AgentState.ABSENT, launchd_agent.agent_state(ctl, _LIVE_LABEL)
             )
             self.assertFalse(plist_path.exists())
+
+    def _switch_off_then_on(
+        self, ctl: launchd_agent.Launchctl, plist_path: Path
+    ) -> None:
+        """Disable the loaded agent, read it off and gone, then enable it and read it back."""
+        launchd_agent.disable_agent(ctl, label=_LIVE_LABEL)
+        self.assertTrue(launchd_agent.is_disabled(ctl, _LIVE_LABEL))
+        self.assertIs(AgentState.ABSENT, launchd_agent.agent_state(ctl, _LIVE_LABEL))
+        launchd_agent.enable_agent(ctl, label=_LIVE_LABEL, plist_path=plist_path)
+        self.assertIs(AgentState.LOADED, launchd_agent.agent_state(ctl, _LIVE_LABEL))
+        self.assertFalse(launchd_agent.is_disabled(ctl, _LIVE_LABEL))

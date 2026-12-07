@@ -118,12 +118,12 @@ def default_read_text(path: Path) -> str:
 class ConfigError(Exception):
     """Exit-2-class failure: a tool's pyproject config could not be trusted.
 
-    Raised for a pyproject that cannot be read or parsed (nested too deeply
-    included), for a key whose value is not a list of strings or holds an entry
+    Raised for a pyproject that cannot be read or parsed (one nested too deeply to
+    parse included), for a key whose value is not a list of strings or holds an entry
     that cannot be a path, and for a target path the walk cannot resolve. It is the
-    ONLY exception the readers let a pyproject's content raise. Never raised for *absent* config, which is a
-    legitimate empty result: the distinction between "no config" and "config I
-    cannot interpret" is the whole point of the type.
+    ONLY exception the readers let a pyproject's content raise. Never raised for
+    *absent* config, which is a legitimate empty result: the distinction between "no
+    config" and "config I cannot interpret" is the whole point of the type.
     """
 
 
@@ -158,6 +158,17 @@ def _tool_table(data: object, table: str) -> dict[str, object]:
     return found if isinstance(found, dict) else {}
 
 
+def _resolve_safe(path: Path) -> Path:
+    """Resolve *path*, rejecting embedded NUL bytes on every platform.
+
+    Windows ``Path.resolve`` does not always raise on an embedded NUL in a non-existent
+    path; checking explicitly keeps the refusal consistent with POSIX.
+    """
+    if "\x00" in str(path):
+        raise ValueError("embedded null byte")
+    return path.resolve()
+
+
 def _resolved_list(
     values: dict[str, object], key: str, *, base: Path, pyproject: Path, table: str
 ) -> list[Path]:
@@ -173,7 +184,7 @@ def _resolved_list(
     resolved: list[Path] = []
     try:
         for entry in entries:
-            resolved.append((base / entry).resolve())
+            resolved.append(_resolve_safe(base / entry))
     except _UNRESOLVABLE as exc:
         # The entry is named by its 1-based position and never quoted: what makes it
         # unusable is typically a control character, and consumers print this line on
@@ -188,8 +199,8 @@ def _resolved_list(
 def _path_fault(exc: Exception) -> str:
     """Why ``Path.resolve`` refused a path, without quoting the path or the error's text.
 
-    A ``ValueError`` is the path's own content -- an embedded NUL, or a lone surrogate
-    that cannot be encoded for the filesystem -- and says so in words. Anything else is
+    A ``ValueError`` is the path's own content (an embedded NUL, or a lone surrogate
+    that cannot be encoded for the filesystem) and says so in words. Anything else is
     named by its type alone, because its text carries the absolute path (the symlink-loop
     ``RuntimeError`` of interpreters before 3.13 quotes it).
     """
@@ -206,7 +217,7 @@ def _resolved_target(path: Path) -> Path:
     have answered, so it stops the gate like any other config that cannot be trusted.
     """
     try:
-        return path.resolve()
+        return _resolve_safe(path)
     except _UNRESOLVABLE as exc:
         raise ConfigError(
             f"cannot resolve the path to search for a {_PYPROJECT_NAME}: "
@@ -369,9 +380,9 @@ def read_path_lists(
     (it holds a NUL, say) raises :class:`ConfigError`.
 
     Built on :func:`read_tool_table` rather than repeating its walk, so the two
-    entry points cannot drift over where config comes from: the property that
-    would otherwise fail silently, since a walk that stopped somewhere else would
-    still return a perfectly well-formed answer.
+    entry points cannot drift over where config comes from. That drift would fail
+    silently, since a walk that stopped somewhere else would still return a
+    perfectly well-formed answer.
     """
     found = read_tool_table(start, table=table, is_file=is_file, read_text=read_text)
     if found is None:

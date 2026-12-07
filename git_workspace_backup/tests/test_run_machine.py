@@ -138,7 +138,9 @@ class RunMachineTests(RunCase):
     ) -> None:
         # One machine alone leaves this: the promote could not confirm, so its snapshot was
         # never ledgered. Status must name that cause first, not only a shared label.
-        with mock.patch.object(brun, "read_bytes_bounded", return_value=None):
+        with mock.patch.object(
+            brun, "read_manifest_beneath_destination", return_value=None
+        ):
             self.assertEqual(self.run_backup(self.request()), brun.EXIT_ATTENTION)
         self.clock = START + timedelta(days=1)
         self.assertEqual(self.run_backup(self.request()), brun.EXIT_OK)

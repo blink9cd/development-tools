@@ -66,7 +66,7 @@ from pathlib import Path
 from typing import NamedTuple, TypeVar
 
 from backup_config import canonical_path, icloud_drive_root
-from backup_fs import read_bytes_bounded, sha256_bytes
+from backup_fs import sha256_bytes
 from backup_json import apfs_name_key
 from backup_icloud import (
     UPLOAD_NONE,
@@ -98,6 +98,7 @@ from backup_machine import IDENTITY_SHOWN
 from backup_promote import (
     MANIFEST_READ_TIMEOUT_S,
     ReadBoundedFn,
+    read_manifest_beneath_destination,
     parse_snapshot_name,
     split_snapshot_name,
 )
@@ -169,7 +170,8 @@ class StatusFacts:
     machine: "str | None" = None
     #: How many snapshot folders directly under the destination are named for other machines.
     other_machines: int = 0
-    #: Problems the installed agent itself raises: a pinned destination not the one judged.
+    #: Problems the installed agent itself raises: a pinned destination not the one judged,
+    #: and launchd_agent's LWCR_CDHASH_REASON when launchd keys the agent's LWCR on a cdhash.
     agent_problems: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -203,7 +205,7 @@ def gather_facts(
     home: Path,
     run: RunCmd,
     machine: str,
-    read_bounded: ReadBoundedFn = read_bytes_bounded,
+    read_bounded: ReadBoundedFn = read_manifest_beneath_destination,
 ) -> StatusFacts:
     """Read the ledger, the last run, and the newest complete snapshot's manifest and uploads.
 

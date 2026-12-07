@@ -6,6 +6,11 @@ configuration is broken or ``--repo`` names another. The plist is read as a regu
 bounded, and never through a symlink, like every other file the tool reads back. Status reads
 the destination install pinned the same way, and names it when it is not the one judged.
 
+The agent runs its script directly or through the Toolkit Launcher. Where this checkout holds
+the launcher's client, its own parser reads both forms; where it does not (an export), only
+the direct form is read, and a launcher form is refused rather than misread, so the
+launcher's ``--python`` flag is never taken for the script.
+
 The parse runs with no entity guard, which is acceptable here for three reasons together: the
 read is bounded at ``PLIST_READ_LIMIT`` (64 KiB), only the user and install write the file,
 and Expat, which plistlib parses XML with, applies its own billion-laughs amplification limit.
@@ -17,11 +22,13 @@ import plistlib
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import TextIO
 
 from backup_config import canonical_path
 from backup_fs import read_regular_file
 from backup_json import apfs_name_key
+from backup_launcher import NO_CLIENT, load_launcher_client
 
 #: The most a plist read back may hold: far more than any plist install writes.
 PLIST_READ_LIMIT = 1 << 16
@@ -32,8 +39,13 @@ _DESTINATION_OPTION = "--destination"
 #: Unicode categories never printed raw: controls, format characters (bidi overrides among
 #: them) and the line and paragraph separators.
 _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
-#: ProgramArguments' first two entries: the interpreter, then the script it runs.
+#: In the direct form, read without the launcher's client: ProgramArguments' first two
+#: entries are the interpreter, then the script it runs.
 _SCRIPT_INDEX = 1
+#: What the launcher form holds where the direct form holds its script.
+_LAUNCHER_PYTHON_FLAG = "--python"
+#: Why ProgramArguments say nothing this tool can read.
+_NOT_A_PROGRAM = "its ProgramArguments are not an interpreter and a script"
 
 
 class AgentArgsError(Exception):
@@ -74,18 +86,50 @@ def installed_agent_from(data: bytes) -> InstalledAgent:
         # binary-format and value errors all reach here. Each is reported, never swallowed.
         raise AgentArgsError(f"not a plist: {exc}") from exc
     args = loaded.get("ProgramArguments") if isinstance(loaded, dict) else None
+    script, options = _script_and_options(args)
+    return InstalledAgent(
+        script=script,
+        repo=_option_value(options, _REPO_OPTION),
+        destination=_option_value(options, _DESTINATION_OPTION),
+    )
+
+
+def _launcher_client() -> "ModuleType | None":
+    """The launcher's client at this tool's monorepo root; None where there is none."""
+    return load_launcher_client()
+
+
+def _script_and_options(args: object) -> "tuple[str, list[str]]":
+    """The script *args* runs and the options it hands it, in either form.
+
+    AgentArgsError when *args* is neither form, when any entry holds a NUL (which a binary
+    plist can carry and path resolution would raise ValueError on), and, without the
+    launcher's client, when it is the launcher form.
+    """
+    client = _launcher_client()
+    if client is None:
+        script, options = _direct_script_and_options(args)
+    else:
+        parsed = client.parse_program_arguments(args)
+        if parsed is None:
+            raise AgentArgsError(_NOT_A_PROGRAM)
+        script, options = str(parsed.script), [str(arg) for arg in parsed.script_args]
+    if "\x00" in script or any("\x00" in option for option in options):
+        raise AgentArgsError("a ProgramArguments entry holds a NUL")
+    return script, options
+
+
+def _direct_script_and_options(args: object) -> "tuple[str, list[str]]":
+    """The direct form's script and options; the launcher form is refused, never misread."""
     if not (
         isinstance(args, list)
         and len(args) > _SCRIPT_INDEX
         and all(isinstance(arg, str) for arg in args)
     ):
-        raise AgentArgsError("its ProgramArguments are not an interpreter and a script")
-    options = args[_SCRIPT_INDEX + 1 :]
-    return InstalledAgent(
-        script=args[_SCRIPT_INDEX],
-        repo=_option_value(options, _REPO_OPTION),
-        destination=_option_value(options, _DESTINATION_OPTION),
-    )
+        raise AgentArgsError(_NOT_A_PROGRAM)
+    if args[_SCRIPT_INDEX] == _LAUNCHER_PYTHON_FLAG:
+        raise AgentArgsError(NO_CLIENT)
+    return args[_SCRIPT_INDEX], args[_SCRIPT_INDEX + 1 :]
 
 
 def _option_value(options: "list[str]", name: str) -> "str | None":

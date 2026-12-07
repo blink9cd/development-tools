@@ -15,8 +15,10 @@ would only hide its exit code behind the deadline.
 ``bootout`` is not instantaneous, so install waits for absent before bootstrapping the same
 label, and then waits for loaded whatever bootstrap exited: a bootstrap racing the old
 instance's teardown can exit non-zero while launchd goes on to load the agent, so the read-back,
-not the exit code, is the confirmation. The plist is written before anything is unloaded, so a
-failure never leaves the old agent gone with no plist to retry from. Uninstall removes the plist
+not the exit code, is the confirmation. Install also clears a switched-off override before
+its bootstrap, since a disabled label is never loaded: installing means on. The plist is
+written before anything is unloaded, so a failure never leaves the old agent gone with no
+plist to retry from. Uninstall removes the plist
 only once launchd confirms the agent absent: until then the plist is what a retry needs.
 
 Entry point assumptions
@@ -32,14 +34,15 @@ from __future__ import annotations
 import enum
 import os
 import plistlib
+import struct
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
-from typing import Final, Union
+from typing import Final
+from xml.parsers.expat import ExpatError
 
 #: The shared libraries this module reaches: the atomic file replacement, the bounded
 #: subprocess runner, and the scheduler artifacts whose label rule a plist must pass.
@@ -71,10 +74,32 @@ sys.path += [
     for folder in [_nearest_library(name, Path(__file__).resolve())]
     if folder is not None
 ]
+# The private text readers and plist builder live in src/, re-exported below.
+sys.path.append(str(Path(__file__).resolve().parent / "src"))
 
 import atomic_write  # noqa: E402 - import follows the sys.path bootstrap above
 import os_schedule_gen  # noqa: E402 - same bootstrap
 from bounded_run import run_bounded  # noqa: E402 - same bootstrap
+
+# Re-exported: callers import these from this module, never from its private src/.
+from os_schedule_gen import ASSOCIATED_KEY as ASSOCIATED_KEY  # noqa: E402 - same bootstrap
+from os_schedule_gen import NO_APPS as NO_APPS  # noqa: E402 - same bootstrap
+from os_schedule_gen import associated_entry as associated_entry  # noqa: E402 - same bootstrap
+from launchd_plist import KEEP_ALIVE_ALWAYS as KEEP_ALIVE_ALWAYS  # noqa: E402 - same bootstrap
+from launchd_plist import PROCESS_TYPE_BACKGROUND as PROCESS_TYPE_BACKGROUND  # noqa: E402 - same bootstrap
+from launchd_plist import PROCESS_TYPE_INTERACTIVE as PROCESS_TYPE_INTERACTIVE  # noqa: E402 - same bootstrap
+from launchd_plist import PROCESS_TYPE_STANDARD as PROCESS_TYPE_STANDARD  # noqa: E402 - same bootstrap
+from launchd_plist import PROCESS_TYPES as PROCESS_TYPES  # noqa: E402 - same bootstrap
+from launchd_plist import RESTART_AFTER_FAILURE as RESTART_AFTER_FAILURE  # noqa: E402 - same bootstrap
+from launchd_plist import KeepAlivePolicy as KeepAlivePolicy  # noqa: E402 - same bootstrap
+from launchd_plist import build_keepalive_plist as build_keepalive_plist  # noqa: E402 - same bootstrap
+from launchd_text import LWCR_CDHASH_REASON as LWCR_CDHASH_REASON  # noqa: E402 - same bootstrap
+from launchd_text import LwcrKey as LwcrKey  # noqa: E402 - same bootstrap
+from launchd_text import PrintFields as PrintFields  # noqa: E402 - same bootstrap
+from launchd_text import lwcr_key as lwcr_key  # noqa: E402 - same bootstrap
+from launchd_text import parse_daily_at as parse_daily_at  # noqa: E402 - same bootstrap
+from launchd_text import parse_disabled as parse_disabled  # noqa: E402 - same bootstrap
+from launchd_text import print_fields as print_fields  # noqa: E402 - same bootstrap
 
 #: The launchd control tool, by absolute path so an agent's minimal PATH cannot shadow it.
 LAUNCHCTL: Final = "/bin/launchctl"
@@ -86,21 +111,8 @@ DEFAULT_DEADLINE_S: Final = 30.0
 POLL_S: Final = 0.5
 #: The bound on any one launchctl call.
 LAUNCHCTL_TIMEOUT_S: Final = 10.0
-#: The pause launchd keeps between two starts of a kept-alive agent that keeps exiting.
-_THROTTLE_S: Final = 10
-#: An agent's restart policy, the plist's ``KeepAlive`` value: ``True`` restarts it after
-#: every exit, and a dictionary of launchd's conditions restarts it only when they hold.
-KeepAlivePolicy = Union[bool, Mapping[str, bool]]
-#: Restart after every exit, a clean one included: for a server that should never stop.
-KEEP_ALIVE_ALWAYS: Final[KeepAlivePolicy] = True
-#: Restart only after a nonzero exit or a crash, so an agent that exits 0 stays stopped
-#: until its next load: for one that ends a refusal no restart can cure that way.
-RESTART_AFTER_FAILURE: Final[Mapping[str, bool]] = MappingProxyType(
-    {"SuccessfulExit": False}
-)
 #: The plist mode: readable by launchd and the owner's tools, writable by the owner only.
 _PLIST_MODE: Final = 0o644
-
 #: Runs one argv under a timeout in seconds and returns the completed process.
 RunCmd = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 
@@ -138,6 +150,12 @@ class ServicePrint:
     stdout: str
     #: Why the state is unknown, and ``""`` for a settled state.
     why: str
+
+
+def lwcr_needs_attention(reading: ServicePrint) -> bool:
+    """Whether *reading* is a loaded agent whose LWCR keys on its program's cdhash."""
+    loaded = reading.state is AgentState.LOADED
+    return loaded and lwcr_key(reading.stdout) is LwcrKey.CDHASH
 
 
 def service_target(uid: int, label: str) -> str:
@@ -275,6 +293,10 @@ def install_agent(
     # A first install has nothing to boot out, so its exit is ignored.
     _run_unchecked(ctl, [LAUNCHCTL, "bootout", target], label=label)
     wait_for(ctl, label, AgentState.ABSENT, deadline_s)
+    # Installing means on: launchd never loads a label its override record has disabled,
+    # however often it is bootstrapped, so the override is cleared first. On an enabled
+    # label it is a no-op, and like bootstrap its exit is not the check: the read-back is.
+    _run_unchecked(ctl, [LAUNCHCTL, "enable", target], label=label)
     # Bootstrap's exit codes are unreliable; the read-back below is the confirmation. A
     # non-zero exit is kept only to explain an agent that then never loads.
     done = _run_unchecked(
@@ -321,42 +343,123 @@ def stop_agent(
     wait_for(ctl, label, AgentState.ABSENT, deadline_s)
 
 
-def build_keepalive_plist(
+def is_disabled(ctl: Launchctl, label: str) -> bool:
+    """Whether launchd's own override record has *label* disabled, which survives a login.
+
+    Raises ValueError for a label :func:`service_target` refuses, and LaunchdError when
+    ``print-disabled`` fails or times out: an unread switch is never taken for either answer.
+    """
+    service_target(ctl.uid, label)  # validates the label before it reaches launchctl
+    argv = [LAUNCHCTL, "print-disabled", _domain(ctl.uid)]
+    done = _run_unchecked(ctl, argv, label=label)
+    if done is None or done.returncode != 0:
+        raise LaunchdError(f"{label}: launchctl print-disabled failed")
+    return parse_disabled(done.stdout).get(label, False)
+
+
+def _checked(ctl: Launchctl, verb: str, label: str) -> None:
+    """Run one ``launchctl <verb> gui/<uid>/<label>`` that must succeed."""
+    argv = [LAUNCHCTL, verb, service_target(ctl.uid, label)]
+    done = _run_unchecked(ctl, argv, label=label)
+    if done is None or done.returncode != 0:
+        raise LaunchdError(f"{label}: launchctl {verb} failed")
+
+
+def _wait_switch(ctl: Launchctl, label: str, disabled: bool, deadline_s: float) -> None:
+    """Poll ``print-disabled`` every ``POLL_S`` until *label* reads *disabled*.
+
+    The override write is not promised to be visible on the very next read, so one read
+    would fail a switch that took; raises LaunchdError at the deadline, as wait_for does.
+    """
+    deadline = ctl.clock() + deadline_s
+    while is_disabled(ctl, label) is not disabled:
+        if ctl.clock() >= deadline:
+            was = "enabled" if disabled else "disabled"
+            verb = "disable" if disabled else "enable"
+            raise LaunchdError(f"{label} still reads {was} after launchctl {verb}")
+        ctl.sleep(POLL_S)
+
+
+def disable_agent(
+    ctl: Launchctl,
     *,
     label: str,
-    program_arguments: Sequence[str],
-    working_directory: str,
-    log_paths: tuple[str, str],
-    path_value: str,
-    keep_alive: KeepAlivePolicy = KEEP_ALIVE_ALWAYS,
-) -> bytes:
-    """The plist of an agent launchd starts at load and restarts as *keep_alive* says.
+    deadline_s: float = DEFAULT_DEADLINE_S,
+    unload: bool = True,
+) -> None:
+    """Disable *label* in launchd's override record, keeping its plist, then confirm it.
 
-    *log_paths* is stdout's file then stderr's; launchd opens them at spawn and does not create
-    their folder. *path_value* is the agent's whole PATH, since launchd's own is minimal.
-    *keep_alive* is the restart policy: after every exit by default, or a dictionary of
-    launchd's conditions such as `RESTART_AFTER_FAILURE`. Raises ValueError for a label
-    os_schedule_gen would refuse as a plist file name.
+    The switch is polled until it reads disabled, by *deadline_s*. With *unload* it is
+    also booted out and waited gone. An agent disabling ITSELF passes
+    ``unload=False``: a bootout would kill it before it could confirm.
     """
-    os_schedule_gen.launchd_plist_path(Path(), label)
-    stdout_path, stderr_path = log_paths
-    return plistlib.dumps(
-        {
-            "Label": label,
-            "ProgramArguments": list(program_arguments),
-            "WorkingDirectory": working_directory,
-            "RunAtLoad": True,
-            # plistlib writes a dict, not a read-only view of one.
-            "KeepAlive": (
-                keep_alive if isinstance(keep_alive, bool) else dict(keep_alive)
-            ),
-            "ThrottleInterval": _THROTTLE_S,
-            "ProcessType": "Background",
-            "StandardOutPath": stdout_path,
-            "StandardErrorPath": stderr_path,
-            "EnvironmentVariables": {"PATH": path_value},
-        }
-    )
+    _checked(ctl, "disable", label)
+    if unload:
+        stop_agent(ctl, label=label, deadline_s=deadline_s)
+    _wait_switch(ctl, label, True, deadline_s)
+
+
+def enable_agent(
+    ctl: Launchctl,
+    *,
+    label: str,
+    plist_path: Path,
+    deadline_s: float = DEFAULT_DEADLINE_S,
+) -> None:
+    """Enable *label*, load its installed plist if it is not loaded, and confirm both.
+
+    The switch is polled until it reads enabled, by *deadline_s*. Raises LaunchdError,
+    before launchctl runs, when no plist is installed at *plist_path*.
+    """
+    if not plist_path.is_file():
+        raise LaunchdError(
+            f"{label}: no installed plist at {plist_path}; install it first"
+        )
+    _checked(ctl, "enable", label)
+    if agent_state(ctl, label) is not AgentState.LOADED:
+        argv = [LAUNCHCTL, "bootstrap", _domain(ctl.uid), str(plist_path)]
+        # As in install_agent, the read-back below, not bootstrap's exit, is the check.
+        _run_unchecked(ctl, argv, label=label)
+        wait_for(ctl, label, AgentState.LOADED, deadline_s)
+    _wait_switch(ctl, label, False, deadline_s)
+
+
+#: What ``plistlib.load`` raises for a corrupt file. Its own InvalidFileException and
+#: expat's error cover most; the rest escape it unwrapped: in XML, a value no number or
+#: date holds (ValueError, AttributeError for a date its pattern misses, OverflowError),
+#: a close with nothing open (IndexError) and an encoding Python does not know
+#: (LookupError, from expat); in a binary plist on an older plistlib, struct.error,
+#: KeyError, IndexError and the same ValueError and OverflowError; and in either, a
+#: pathologically nested document (RecursionError). LookupError is the base of
+#: IndexError and KeyError, so it names all three.
+_PLIST_PARSE_ERRORS: Final = (
+    plistlib.InvalidFileException,
+    ExpatError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    struct.error,
+    LookupError,
+    AttributeError,
+)
+
+
+def installed_plist(path: Path) -> dict[str, object] | None:
+    """The installed plist at *path* as a dict, or None when none is installed.
+
+    A plist whose top level is not a dictionary is no agent's, so it reads as None too.
+    Raises LaunchdError for a file plistlib cannot parse, which is corrupt, not absent.
+    """
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            loaded = plistlib.load(handle)
+    except _PLIST_PARSE_ERRORS as error:
+        raise LaunchdError(
+            f"the installed plist {path} is unreadable: {error}"
+        ) from error
+    return loaded if isinstance(loaded, dict) else None
 
 
 def real_launchctl() -> Launchctl:  # pragma: no cover - real host seam

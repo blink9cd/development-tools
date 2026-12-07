@@ -43,7 +43,7 @@ from typing import TextIO
 
 from backup_build import BuildRequest, build_snapshot, memory_repos
 from backup_config import BackupConfig
-from backup_fs import read_bytes_bounded, sha256_bytes
+from backup_fs import sha256_bytes
 from backup_machine import MachineError, ensure_identity, identity_path, read_identity
 from backup_ledger import (
     LedgerError,
@@ -75,6 +75,7 @@ from backup_promote import (
     parse_snapshot_name,
     promote,
     prune,
+    read_manifest_beneath_destination,
     snapshot_name,
 )
 from backup_roots import Roots
@@ -343,7 +344,7 @@ def _save_problem(state: Path, ledger: Ledger) -> "str | None":
 def _confirmation_problem(target: Path, manifest: Manifest) -> "str | None":
     """Why the promoted manifest does not read back as the bytes written, or None."""
     path = target / MANIFEST_NAME
-    data = read_bytes_bounded(path, MANIFEST_READ_TIMEOUT_S)
+    data = read_manifest_beneath_destination(path, MANIFEST_READ_TIMEOUT_S)
     if data is None:
         return f"{path} could not be read within {MANIFEST_READ_TIMEOUT_S:g}s"
     if sha256_bytes(data) != sha256_bytes(manifest_bytes(manifest)):

@@ -1,14 +1,17 @@
 r"""The escapes and refusals that keep a path a path in the systemd units and the cron line.
 
-Private to os_schedule_gen: its builders and its command-line front end call these. One
-rule set per format, because each consumer reads a different set of characters specially:
+Private to os_schedule_gen: its builders and its command-line front end call these. It
+also holds the launchd plist's entry helpers (``ASSOCIATED_KEY``, ``NO_APPS`` and
+``associated_entry``), which sit beside the environment merge.
+
+The escapes follow one rule set per format, because each consumer reads a different set of characters specially:
 systemd's unit parser, its specifier and variable expansion, cron's ``%`` and ``sh``, and the
 Windows command-line parser a Task Scheduler action's ``Arguments`` goes through.
 
 An argument is written bare when :func:`is_bare_word` holds (a non-empty run of letters,
 digits and ``_ . / : = + , @ -``), because no format here reads any of those specially, and
-quoted otherwise. That is what keeps a trusted literal such as ``--mode run`` byte for byte
-as it always was, while a caller's ``a b`` or ``$x`` is quoted like any path.
+quoted otherwise. That is what keeps a trusted literal such as ``--mode run`` bare in every
+format, while a caller's ``a b`` or ``$x`` is quoted like any path.
 
 The one value no escape can save is ``WorkingDirectory=``: systemd takes the rest of that
 line as the path, unquoted, so only ``%`` can be escaped there. Its unit-file parser joins a
@@ -21,7 +24,8 @@ from __future__ import annotations
 
 import re
 from pathlib import PurePosixPath
-from typing import Callable, Optional
+from types import MappingProxyType
+from typing import Callable, Final, Mapping, Optional, Sequence
 
 #: The characters an argument may hold and still be written bare in every format: none of
 #: them is whitespace, a quote, an escape, an expansion (``%``, ``$``, ``~``), a glob or an
@@ -37,6 +41,31 @@ JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: Task Scheduler field means. Newline and carriage return are among them, though the
 #: line-break refusal names them first.
 _XML_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f]")
+#: The variable a builder's ``path_value`` sets, which no extra environment may set again.
+_PATH_VARIABLE = "PATH"
+#: No extra environment: read-only, so the default every call shares can never be changed.
+NO_ENVIRONMENT: Mapping[str, str] = MappingProxyType({})
+#: The plist key that names the app an agent belongs to. System Settings' Login Items
+#: lists the agent under that app's row; an agent naming none is listed under the
+#: developer name on its program's signing certificate.
+ASSOCIATED_KEY: Final = "AssociatedBundleIdentifiers"
+#: No app: the key is left out, so every plist written before the key existed is
+#: unchanged byte for byte.
+NO_APPS: Final[tuple[str, ...]] = ()
+
+
+def associated_entry(apps: Sequence[str]) -> dict[str, list[str]]:
+    """The plist entry naming `apps`, or no entry at all for none.
+
+    Raises ValueError for an id that is not a non-blank string, so a layout read wrong
+    can never write a key that groups an agent under nothing.
+    """
+    for app in apps:
+        if not isinstance(app, str) or not app.strip():
+            raise ValueError(
+                f"an associated bundle id must be a non-blank string: {app!r}"
+            )
+    return {ASSOCIATED_KEY: list(apps)} if apps else {}
 
 
 def is_bare_word(word: str) -> bool:
@@ -135,6 +164,20 @@ def command_words(
     return [quote(value) for value in fixed if value is not None] + [
         word(arg) for arg in args
     ]
+
+
+def launchd_environment(
+    path_value: str, environment: Mapping[str, str]
+) -> "dict[str, str]":
+    """A plist's ``EnvironmentVariables``: ``PATH`` from *path_value*, then *environment*.
+
+    An empty *path_value* writes no ``PATH``, matching the systemd ``Environment=`` line:
+    an empty override would blank the search path rather than fall back to the inherited
+    one. Raises ValueError for an *environment* naming PATH, which *path_value* alone sets.
+    """
+    if _PATH_VARIABLE in environment:
+        raise ValueError("the agent's PATH is path_value's; environment may not set it")
+    return {**({_PATH_VARIABLE: path_value} if path_value else {}), **environment}
 
 
 def refuse_line_breaks(**values: str) -> None:

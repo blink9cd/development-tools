@@ -66,7 +66,11 @@ from backup_fs import (
 from backup_ledger import LedgerError, load_ledger, state_dir_for
 from backup_manifest import MANIFEST_NAME, parse_manifest
 from backup_model import STATE_PROMOTED, FileEntry, Manifest
-from backup_promote import MANIFEST_READ_TIMEOUT_S, split_snapshot_name
+from backup_promote import (
+    MANIFEST_READ_LIMIT,
+    MANIFEST_READ_TIMEOUT_S,
+    split_snapshot_name,
+)
 
 EXIT_VERIFIED = 0
 EXIT_NOT_VERIFIED = 1
@@ -75,8 +79,6 @@ EXIT_UNJUDGED = 2
 DS_STORE = ".DS_Store"
 #: How long one listed file may go without yielding a chunk before it is abandoned.
 STALL_TIMEOUT_S = 60.0
-#: The most a manifest read back may hold: far beyond any archive listing this tool writes.
-MANIFEST_READ_LIMIT = 1 << 26
 #: What older iCloud Drive leaves in place of an offloaded file: ``.<name>.icloud`` beside it.
 _PLACEHOLDER = ".{}.icloud"
 #: What opening a symlink no-follow, or a special file as a regular one, raises.
