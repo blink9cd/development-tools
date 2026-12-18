@@ -64,12 +64,13 @@ class ScheduleValidationTests(unittest.TestCase):
     def test_a_bool_hour_or_minute_is_refused(self) -> None:
         # bool is an int, so True passed the range check: cron's fields then read
         # "False True * * 1", and launchd's plist carried <true/> where it wants an integer.
-        for hour, minute in ((True, 0), (0, False), (False, True)):
+        # Non-int floats must be refused for the same reason.
+        for hour, minute in ((True, 0), (0, False), (False, True), (1.5, 0), (0, 1.5)):
             with self.subTest(hour=hour, minute=minute):
                 with self.assertRaises(ValueError):
-                    sa.WeeklySchedule(weekday="Monday", hour=hour, minute=minute)
+                    sa.WeeklySchedule(weekday="Monday", hour=hour, minute=minute)  # type: ignore[arg-type] # non-int is the test
                 with self.assertRaises(ValueError):
-                    sa.DailySchedule(hour=hour, minute=minute)
+                    sa.DailySchedule(hour=hour, minute=minute)  # type: ignore[arg-type] # non-int is the test
 
     def test_the_range_ends_are_accepted(self) -> None:
         for hour, minute in ((0, 0), (23, 59)):

@@ -45,6 +45,13 @@ class UnitLocationTests(unittest.TestCase):
             relocated / "systemd" / "user",
         )
 
+    def test_systemd_units_ignore_relative_xdg_config_home(self) -> None:
+        """Per the XDG Base Directory standard, a relative XDG_CONFIG_HOME is invalid and falls back."""
+        self.assertEqual(
+            sa.systemd_unit_dir(self.home, environ={"XDG_CONFIG_HOME": "relative/cfg"}),
+            self.home / ".config" / "systemd" / "user",
+        )
+
     def test_the_launch_agent_is_user_scoped_not_system_scoped(self) -> None:
         """Under the home dir, so installing needs no root (see requires_elevation)."""
         self.assertEqual(
@@ -119,12 +126,11 @@ class SystemdUnitContentTests(unittest.TestCase):
         """
         self.assertIn(f"TimeoutStartSec={sa.RUN_TIME_LIMIT_SECONDS}", self.service)
 
-    def test_the_shared_ceiling_is_three_hours(self) -> None:
-        """The value itself, pinned: a sweep that runs every stage live under the read
-        trace takes most of two hours, and its read-map step still needs time left of
-        the limit, so the ceiling is three hours; two was too short."""
+    def test_the_shared_ceiling_is_four_hours(self) -> None:
+        """The value itself, pinned: the default ceiling is four hours (three was too
+        short for an uncached, traced sweep with a 1200 s trailing margin)."""
         self.assertEqual(
-            (sa.RUN_TIME_LIMIT_HOURS, sa.RUN_TIME_LIMIT_SECONDS), (3, 10800)
+            (sa.RUN_TIME_LIMIT_HOURS, sa.RUN_TIME_LIMIT_SECONDS), (4, 14400)
         )
 
     def test_the_timer_is_persistent_so_a_missed_week_still_runs(self) -> None:

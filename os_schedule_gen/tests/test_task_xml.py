@@ -58,7 +58,7 @@ EXPECTED_WEEKLY_XML = r"""<?xml version="1.0" encoding="UTF-16"?>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
-    <ExecutionTimeLimit>PT3H</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT4H</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -202,9 +202,28 @@ class RenderTaskXmlValidationTests(unittest.TestCase):
             _render(logon_type="Password")
 
     def test_rejects_repeat_minutes_out_of_range(self) -> None:
-        for minutes in (0, 1441):
+        for minutes in (0, 1441, True, False, 1.5):
             with self.subTest(minutes=minutes), self.assertRaises(ValueError):
-                _render(triggers=(sa.RepeatEvery(minutes=minutes, start=_START),))
+                _render(
+                    triggers=(
+                        sa.RepeatEvery(minutes=minutes, start=_START),  # type: ignore[arg-type] # non-int is the test
+                    )
+                )
+
+    def test_rejects_control_characters_in_rendered_fields(self) -> None:
+        for field, value in (
+            ("task_name", "\\a\nb"),
+            ("description", "bad\x01desc"),
+            ("arguments", "a\rb"),
+            ("execution_limit", "PT1M\x00"),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                _render(**{field: value})  # type: ignore[arg-type] # each key is a valid str kwarg
+
+    def test_rejects_blank_or_control_at_logon_user_id(self) -> None:
+        for bad in ("", "   ", "DOM\\user\x00", "DOM\\user\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _render(triggers=(sa.AtLogon(user_id=bad),))
 
 
 if __name__ == "__main__":

@@ -76,6 +76,7 @@ from boundedrun_memory import MemoryLimitExceeded as MemoryLimitExceeded
 from boundedrun_memory import MemoryWatchFailed as MemoryWatchFailed
 from boundedrun_memory import TreeObserver as TreeObserver
 import boundedrun_contained
+from boundedrun_cpu import CpuObserver as CpuObserver
 import boundedrun_posix_tree
 import boundedrun_spawn
 import boundedrun_stream
@@ -347,15 +348,12 @@ def _drainer(
     stdin_data: _Stream | None,
     clock: Clock | None = None,
     memory: boundedrun_memory.MemoryBound | None = None,
+    cpu: CpuObserver | None = None,
 ) -> Callable[[subprocess.Popen[_Stream]], tuple[_Stream, _Stream]]:
-    """The drain the spawn runs on a child once it is registered (property 8).
-
-    It contains the child, drains it under its bounds and releases its job after
-    (``src/boundedrun_contained.py``).
-    """
+    """The drain the spawn runs on a registered child (property 8), bound to its bounds."""
     return lambda child: boundedrun_contained.drain_contained(
         child, argv, timeout, kill_tree_fn, stdin_data, clock, memory,
-        contain=_start_contained, release=_release,
+        contain=_start_contained, release=_release, cpu=cpu,
     )  # fmt: skip
 
 
@@ -372,6 +370,7 @@ def run_bounded(
     inherit_stderr: bool = False,
     memory_limit: int | None = None,
     tree_observer: TreeObserver | None = None,
+    cpu_observer: CpuObserver | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run *argv*, capturing text output, bounded by *timeout* with a real tree kill.
 
@@ -405,24 +404,26 @@ def run_bounded(
     the partial output; one that cannot read the tree kills it too and raises
     :class:`MemoryWatchFailed`. macOS and Linux only; elsewhere, and for a value that is not a
     positive ``int``, ValueError before spawning. *tree_observer*, which needs it, is filled in
-    with how many processes the watchdog saw in the tree (:class:`TreeObserver`).
+    with how many processes the watchdog saw in the tree (:class:`TreeObserver`), and
+    *cpu_observer* with the child's CPU seconds once it is reaped (:class:`CpuObserver`).
 
     Deliberately not used as a context manager: ``Popen.__exit__`` calls an unbounded ``wait()``,
     which would reintroduce the very hang this module removes on the failed-kill path.
     """
-    refuse_bad_call(argv, clock, stdin_text)
+    refuse_bad_call(argv, timeout, clock, stdin_text)
     memory = boundedrun_memory.memory_bound(memory_limit, sys.platform, tree_observer)
+    flags = spawn_creationflags(platform=sys.platform, hide_window=hide_window)
     proc, (stdout, stderr) = boundedrun_spawn.run_text(
         argv,
         cwd=cwd,
         env=env,
         piped_stdin=stdin_text is not None,
-        creationflags=spawn_creationflags(
-            platform=sys.platform, hide_window=hide_window
-        ),
+        creationflags=flags,
         encoding=stdio_utf8.ENCODING,
         errors=stdio_utf8.CAPTURE_ERRORS,
-        drain=_drainer(argv, timeout, kill_tree_fn, stdin_text, clock, memory),
+        drain=_drainer(
+            argv, timeout, kill_tree_fn, stdin_text, clock, memory, cpu_observer
+        ),
         kill_tree_fn=kill_tree_fn,
         inherit_stderr=inherit_stderr,
     )
@@ -443,26 +444,28 @@ def run_bounded_bytes(
     hide_window: bool = False,
     memory_limit: int | None = None,
     tree_observer: TreeObserver | None = None,
+    cpu_observer: CpuObserver | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Binary-mode sibling of :func:`run_bounded`, for a caller that feeds and reads raw bytes.
 
     Exists for a caller that runs a program such as git in binary mode with piped stdin. Kept a
     separate named function rather than a ``text: bool`` switch so each has one reason to exist
     and mypy needs no ``@overload``. Its no-stdin arm is ``DEVNULL``, and *clock* means
-    what it does there, and so do *hide_window*, *memory_limit* and *tree_observer*, for the
-    same reasons as :func:`run_bounded`'s.
+    what it does there, and so do *hide_window*, *memory_limit*, *tree_observer*, and
+    *cpu_observer*, for the same reasons as :func:`run_bounded`'s.
     """
-    refuse_bad_call(argv, clock, stdin_bytes)
+    refuse_bad_call(argv, timeout, clock, stdin_bytes)
     memory = boundedrun_memory.memory_bound(memory_limit, sys.platform, tree_observer)
+    flags = spawn_creationflags(platform=sys.platform, hide_window=hide_window)
     proc, (stdout, stderr) = boundedrun_spawn.run_bytes(
         argv,
         cwd=cwd,
         env=env,
         piped_stdin=stdin_bytes is not None,
-        creationflags=spawn_creationflags(
-            platform=sys.platform, hide_window=hide_window
+        creationflags=flags,
+        drain=_drainer(
+            argv, timeout, kill_tree_fn, stdin_bytes, clock, memory, cpu_observer
         ),
-        drain=_drainer(argv, timeout, kill_tree_fn, stdin_bytes, clock, memory),
         kill_tree_fn=kill_tree_fn,
     )
     return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
@@ -487,7 +490,7 @@ def stream_bounded(
     it (``src/boundedrun_stream.py``). Every refusal, ``memory_limit=`` on Windows among them,
     is raised here, before anything is spawned, and nothing starts until the stream is entered.
     """
-    refuse_bad_call(argv, None, None)
+    refuse_bad_call(argv, timeout, None, None)
     memory = boundedrun_memory.memory_bound(memory_limit, sys.platform, tree_observer)
     flags = spawn_creationflags(platform=sys.platform, hide_window=hide_window)
     spawn = boundedrun_stream.StreamSpawn(cwd, env, flags, _start_contained, _release)

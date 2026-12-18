@@ -192,11 +192,15 @@ class SystemdKeywordTests(unittest.TestCase):
                     )
 
     def test_a_time_limit_that_is_not_a_positive_int_is_refused(self) -> None:
-        for limit in (0, -1, True):
+        for limit in (0, -1, True, 1.5):
             with self.subTest(limit=limit):
                 with self.assertRaises(ValueError):
                     sa.build_systemd_units(
-                        _WEEKLY, _PROGRAM, None, "", time_limit_seconds=limit
+                        _WEEKLY,
+                        _PROGRAM,
+                        None,
+                        "",
+                        time_limit_seconds=limit,  # type: ignore[arg-type] # non-int is the test
                     )
 
 
@@ -403,6 +407,11 @@ class AssociatedAppsTests(unittest.TestCase):
     def test_a_non_string_id_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             sa.associated_entry((7,))  # type: ignore[arg-type] # the wrong type is the test
+
+    def test_a_bare_string_or_bytes_is_refused(self) -> None:
+        for bad in ("local.example.app", b"local.example.app"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sa.associated_entry(bad)  # type: ignore[arg-type] # bare str/bytes is the test
 
 
 class CronKeywordTests(unittest.TestCase):

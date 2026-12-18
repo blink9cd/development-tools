@@ -10,13 +10,16 @@ and verify what they name, so each must be a relative path that cannot leave it.
 that, an edited ``../<sibling>/workspace.bundle`` would let a corrupt snapshot verify by
 hashing a neighboring snapshot's intact file.
 
-Two exceptions to "exactly the current schema", each a field added after snapshots without
+Three exceptions to "exactly the current schema", each a field added after snapshots without
 it were written. A bundle entry without ``stashes`` was written before stash entries were
 recorded, and reads as recording none. A manifest without ``machine`` was written before
 machine identity, and reads as naming no machine; the writer leaves the field out for such a
 manifest, so it round-trips, and a ``machine`` that is present must be a valid label
-(backup_machine). Read as "not ours", every snapshot taken before either change would be
-kept past its retention forever.
+(backup_machine). A manifest without ``vanished`` lists no source that disappeared while
+its run read it; the writer leaves the field out when there is none, so a manifest written by
+a run with nothing vanished is byte-for-byte what it was before the field existed. Read as
+"not ours", every snapshot taken before any of these changes would be kept past its
+retention forever.
 """
 
 from __future__ import annotations
@@ -53,14 +56,32 @@ _MANIFEST_KEYS = frozenset(field.name for field in fields(Manifest))
 _BUNDLE_KEYS = frozenset(field.name for field in fields(BundleEntry))
 _STASHES_KEY = "stashes"
 _MACHINE_KEY = "machine"
+#: Optional in both records, left out when it lists nothing (``backup_ledger`` reuses it).
+VANISHED_KEY = "vanished"
+_OPTIONAL_KEYS = frozenset({_MACHINE_KEY, VANISHED_KEY})
 
 
 def manifest_to_json(manifest: Manifest) -> str:
-    """The manifest in this tool's envelope as stable JSON; no ``machine`` when it names none."""
+    """The manifest in this tool's envelope as stable JSON.
+
+    No ``machine`` when it names none, and no ``vanished`` when nothing vanished.
+    """
     body = asdict(manifest)
     if manifest.machine is None:
         del body[_MACHINE_KEY]
-    return envelope_to_json(body)
+    return envelope_to_json(without_empty_vanished(body))
+
+
+def without_empty_vanished(body: dict[str, object]) -> dict[str, object]:
+    """*body* without its ``vanished`` key when that lists nothing; *body* itself, edited."""
+    if not body[VANISHED_KEY]:
+        del body[VANISHED_KEY]
+    return body
+
+
+def vanished_names(obj: dict[str, object]) -> tuple[str, ...]:
+    """The ``vanished`` list in *obj*, or none when the record has no such key."""
+    return get_list(obj, VANISHED_KEY, str_item) if VANISHED_KEY in obj else ()
 
 
 # fuzz-target
@@ -68,7 +89,7 @@ def parse_manifest(data: bytes) -> "Manifest | None":
     """The manifest in *data*, or None when it is not exactly this tool's current schema."""
     try:
         obj = open_envelope(
-            data, _MANIFEST_KEYS - {_MACHINE_KEY}, optional=frozenset({_MACHINE_KEY})
+            data, _MANIFEST_KEYS - _OPTIONAL_KEYS, optional=_OPTIONAL_KEYS
         )
         recorded = _MACHINE_KEY in obj
         return Manifest(
@@ -82,6 +103,7 @@ def parse_manifest(data: bytes) -> "Manifest | None":
             skipped_symlinks=get_list(obj, "skipped_symlinks", str_item),
             unclassified_ignored=get_list(obj, "unclassified_ignored", str_item),
             machine=_machine(obj) if recorded else None,
+            vanished=vanished_names(obj),
         )
     except ShapeError:
         return None

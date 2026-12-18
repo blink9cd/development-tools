@@ -161,7 +161,7 @@ class TreeObserver:
     descendant that started and ended between two polls is never seen.
 
     ``pid`` is the direct child's process ID, set as its watchdog is made, before the first
-    poll, so a caller that must name the child afterwards (a crash-report claim) can, however
+    poll, so a caller that must name the child afterward (a crash-report claim) can, however
     the run ended: ``None`` only when no child was watched (it never started, the run was
     refused before spawning, or the child started but containing it, in its Windows job,
     raised before its watchdog was made). Once the run has ended that pid is free for

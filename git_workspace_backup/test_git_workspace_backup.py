@@ -110,6 +110,8 @@ _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_state_base.py": 15,
     "test_status.py": 17,
     "test_status_gather.py": 16,
+    "test_vanished.py": 17,
+    "test_vanished_root.py": 22,
     "test_verify_guards.py": 17,
     "test_zip.py": 22,
 }

@@ -21,11 +21,13 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Union
 from xml.sax.saxutils import escape
 
+from sched_escape import refuse_xml_controls
+
 if TYPE_CHECKING:
     # Type-only: the renderer reads only the schedules' derived notations, so it needs
     # neither class at run time.
-    from sched_daily import DailySchedule
-    from sched_weekly import WeeklySchedule
+    from sched_daily import DailySchedule, HourlySchedule, IntervalSchedule
+    from sched_weekly import MultiDaySchedule, WeeklySchedule
 
 #: The principal logon types a caller may request. S4U runs whether or not the user is
 #: signed in, with no stored password; InteractiveToken runs only inside the user's own
@@ -39,9 +41,9 @@ _MAX_REPEAT_MINUTES = 1440
 
 @dataclass(frozen=True)
 class WeeklyAt:
-    """A ``CalendarTrigger`` firing once a week at *schedule*, not before *start_date*."""
+    """A ``CalendarTrigger`` firing weekly on *schedule*, not before *start_date*."""
 
-    schedule: WeeklySchedule
+    schedule: Union[WeeklySchedule, MultiDaySchedule]
     start_date: date
 
 
@@ -75,6 +77,30 @@ class AtLogon:
 TaskTrigger = Union[WeeklyAt, DailyAt, RepeatEvery, AtLogon]
 
 
+def trigger_for_schedule(
+    schedule: "Union[WeeklySchedule, MultiDaySchedule, DailySchedule, HourlySchedule, IntervalSchedule]",
+    start_date: date,
+) -> TaskTrigger:
+    """Map any library schedule to its corresponding Task Scheduler trigger."""
+    from sched_daily import DailySchedule, HourlySchedule, IntervalSchedule
+
+    if isinstance(schedule, DailySchedule):
+        return DailyAt(schedule, start_date)
+    if isinstance(schedule, HourlySchedule):
+        return RepeatEvery(
+            60,
+            datetime(
+                start_date.year, start_date.month, start_date.day, 0, schedule.minute
+            ),
+        )
+    if isinstance(schedule, IntervalSchedule):
+        return RepeatEvery(
+            schedule.minutes,
+            datetime(start_date.year, start_date.month, start_date.day, 0, 0),
+        )
+    return WeeklyAt(schedule, start_date)
+
+
 def _validate(triggers: Sequence[TaskTrigger], logon_type: str) -> None:
     """Raise ValueError for input Task Scheduler would reject or silently misread."""
     if not triggers:
@@ -82,13 +108,18 @@ def _validate(triggers: Sequence[TaskTrigger], logon_type: str) -> None:
     if logon_type not in LOGON_TYPES:
         raise ValueError(f"logon_type must be one of {LOGON_TYPES}, not {logon_type!r}")
     for trigger in triggers:
-        if isinstance(trigger, RepeatEvery) and not (
-            _MIN_REPEAT_MINUTES <= trigger.minutes <= _MAX_REPEAT_MINUTES
+        if isinstance(trigger, RepeatEvery) and (
+            type(trigger.minutes) is not int
+            or not (_MIN_REPEAT_MINUTES <= trigger.minutes <= _MAX_REPEAT_MINUTES)
         ):
             raise ValueError(
                 f"repeat minutes must be {_MIN_REPEAT_MINUTES}..{_MAX_REPEAT_MINUTES}, "
-                f"not {trigger.minutes}"
+                f"not {trigger.minutes!r}"
             )
+        if isinstance(trigger, AtLogon):
+            if not trigger.user_id.strip():
+                raise ValueError(f"user_id must be non-blank: {trigger.user_id!r}")
+            refuse_xml_controls(user_id=trigger.user_id)
 
 
 def _trigger_xml(trigger: TaskTrigger) -> str:
@@ -148,6 +179,14 @@ def render_task_xml(
     *logon_type*, or a repeat interval outside 1..1440.
     """
     _validate(triggers, logon_type)
+    refuse_xml_controls(
+        task_name=task_name,
+        description=description,
+        command=command,
+        arguments=arguments,
+        working_directory=working_directory,
+        execution_limit=execution_limit,
+    )
     trigger_block = "\n".join(_trigger_xml(trigger) for trigger in triggers)
     args = escape(arguments, {'"': "&quot;"})
     # Each optional element carries its own leading newline and indent, so leaving one

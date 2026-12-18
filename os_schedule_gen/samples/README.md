@@ -1,7 +1,8 @@
 # `os_schedule_gen` sample: one weekly and one daily schedule, every target
 
 Two commands, each writing all four targets into its own folder. The weekly one sets
-every optional field the artifacts carry: a description, a working directory, a `PATH`, a
+every optional field the artifacts carry (except `--env`, which `task-xml` does not
+support): a description, a working directory, a `PATH`, a
 launchd log folder, a time limit and a logon type. The daily one sets only the required
 options, so its files show each scheduler's defaults: no working directory, an inherited
 `PATH`, no launchd log keys. Both fix `--start-date`, which otherwise defaults to today,
@@ -9,6 +10,9 @@ so the Task XML is the same on every run. Every path is a made-up one under `/op
 or `/var/tmp`; nothing is installed or run. One command renders every target from the
 same values, so the Task XML carries those POSIX paths too: a real Windows task would be
 rendered on its own, with `--target task-xml` and Windows paths.
+
+Activate your virtual environment first so `python` is on `PATH`, or substitute `python3.12`
+(or `os-schedule-gen` if installed) when running outside one.
 
 Run it from the tool's own folder, the one holding `os_schedule_gen.py` and this
 `samples/` folder, with any Python 3.11 or newer:

@@ -3,9 +3,9 @@
 
 Deliberately not named ``test_*``, so the aggregator's discover skips it.
 
-The client is found by the same seam the tool uses: in the monorepo that is
-``utilities/stable_launcher/src/launcher_client.py``, and in an export, whose folders are
-not the monorepo's, it is None, so every case that needs the real client skips there. Each
+The client is found by the same seam the tool uses: in an enclosing repository that is
+``utilities/stable_launcher/src/launcher_client.py``, and in a standalone copy, whose folders
+do not match that layout, it is None, so every case that needs the real client skips there. Each
 copy is planted in a temporary checkout, :func:`point_at` moves the seam's location into
 it, and it is imported inside :func:`fresh_client_import`, so no case sees another's copy
 and none leaves its import behind.
@@ -70,19 +70,19 @@ def real_client_file() -> "Path | None":
 
 
 def location_in(root: Path) -> Path:
-    """Where ``backup_launcher`` sits in a monorepo-shaped checkout at *root*."""
+    """Where ``backup_launcher`` sits in an enclosing-repository checkout at *root*."""
     return root / backup_launcher.LAYOUT
 
 
 def point_at(root: Path) -> "mock._patch[Path]":
-    """A patch moving the seam's location into the monorepo-shaped checkout at *root*."""
+    """A patch moving the seam's location into the enclosing-repository checkout at *root*."""
     return mock.patch.object(backup_launcher, "_LOCATION", location_in(root))
 
 
 def plant_client(root: Path, *, with_cli: bool = True) -> Path:
     """Make *root* a checkout holding a copy of this tree's client; return *root*.
 
-    It holds ``.git`` and the client at the monorepo's layout; :func:`point_at` it for the
+    It holds ``.git`` and the client at the expected layout; :func:`point_at` it for the
     seam to find it.
 
     *with_cli* adds an empty stand-in ``stable_launcher.py`` beside the client's ``src/``,

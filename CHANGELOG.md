@@ -2,6 +2,26 @@
 
 Notable changes to this project, newest first.
 
+## 0.5.0 - 2026-12-17
+
+### Added
+
+- Bundled `os_schedule_gen`: exposes `--env KEY=VAL`, `--stdout`, automatic creation of
+  missing `--output-dir` directories, and hourly, interval, and multi-day schedules.
+- Bundled `bounded_run`: `cpu_observer` reports the child's CPU seconds from its reap.
+
+### Changed
+
+- Bundled `os_schedule_gen`: raised the default run-time ceiling from 3 hours to 4 hours.
+
+### Fixed
+
+- `git_workspace_backup`: treats a source file deleted mid-run beneath the unchanged root
+  (judged as the read opens) as vanished rather than a failure, and documents the vanished
+  class's three known limits.
+- Bundled `bounded_run`: the reap hook holds no reference back to its `Popen` instance,
+  and non-finite or non-positive timeouts are rejected before spawning.
+
 ## 0.4.0 - 2026-12-07
 
 ### Added

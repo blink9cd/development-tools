@@ -236,7 +236,7 @@ it:
   still refused, by the open. This too is the forged file arriving a moment
   later, with the same reach: whoever can do it can write the folder.
 - **The contents can change after the read.** The bytes are those of one moment;
-  nothing holds the file still afterwards.
+  nothing holds the file still afterward.
 
 ### A volume with no file numbers
 

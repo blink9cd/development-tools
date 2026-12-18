@@ -281,7 +281,7 @@ One live test installs `local.launchd-agent.selftest` running `/usr/bin/true` fr
 folder, reads it loaded, disables it and reads it disabled and absent, enables it and reads
 it loaded and enabled, then resets the override to enabled, uninstalls it and reads it absent.
 It mutates the real launchd, so it
-is skipped unless the owner opts in with `LAUNCHD_AGENT_LIVE=1`, on macOS:
+is skipped unless you opt in with `LAUNCHD_AGENT_LIVE=1`, on macOS:
 
 ```bash
 cd tests && LAUNCHD_AGENT_LIVE=1 python -m unittest test_launchd_lifecycle.LiveLaunchdTest -v

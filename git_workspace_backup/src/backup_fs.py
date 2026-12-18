@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 from collections.abc import Callable
+from typing import TypeVar
 from pathlib import Path
 
 # atomic_write, the shared atomic file replacement, at one fixed place: its folder directly
@@ -39,6 +40,7 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
 ReadBytesFn = Callable[[Path], bytes]
+_T = TypeVar("_T")
 
 
 def atomic_write_text(path: Path, text: str, *, private: bool = False) -> None:
@@ -106,19 +108,27 @@ def read_bytes_bounded(
     """Read *path* on a watchdog thread; None when the read fails or outlives *timeout*.
 
     iCloud materializes an offloaded file on first read, which can block on the network
-    with no timeout parameter to pass, so the wait is bounded here instead. An abandoned
-    read keeps its daemon thread until the read returns; the caller has already moved on.
+    with no timeout parameter to pass, so the wait is bounded here instead.
     """
-    result: list[bytes] = []
+    return call_bounded(lambda: reader(path), timeout)
 
-    def _read() -> None:
+
+def call_bounded(call: Callable[[], _T], timeout: float) -> "_T | None":
+    """*call* on a watchdog thread; None when it raises OSError or outlives *timeout*.
+
+    For a blocking filesystem call with no timeout parameter of its own. An abandoned call
+    keeps its daemon thread until it returns; the caller has already moved on.
+    """
+    result: list[_T] = []
+
+    def _call() -> None:
         try:
-            result.append(reader(path))
+            result.append(call())
         except OSError:
-            # Unreadable is reported to the caller as None below; nothing to add here.
+            # A failure is reported to the caller as None below; nothing to add here.
             return
 
-    worker = threading.Thread(target=_read, daemon=True)
+    worker = threading.Thread(target=_call, daemon=True)
     worker.start()
     worker.join(timeout)
     return result[0] if result else None

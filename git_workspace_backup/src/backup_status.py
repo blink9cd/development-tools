@@ -25,6 +25,9 @@ staleness. Nor does it mask an incomplete snapshot:
 a skip overwrites the record of the run before it, so when the newest snapshot the ledger
 holds is incomplete, that is reported in the record's place.
 
+A last run whose only problems are sources that vanished while it read them (backup_zip) is
+complete, so healthy; how many vanished is one note.
+
 A bare-named folder under the destination that the ledger does not hold is a note, not a
 problem. Prune never touches one, which is the safe direction, but one is never reclaimed
 either: a promote that could not confirm leaves one, and after a machine restore the ledger,
@@ -59,7 +62,7 @@ from __future__ import annotations
 
 import itertools
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -273,7 +276,7 @@ def judge(facts: StatusFacts) -> Verdict:
         *_snapshot_problems(facts),
         *_identity_problems(facts),
     )
-    notes = tuple(_notes(facts))
+    notes = tuple(_notes(facts, facts.last_run))
     if problems:
         return Verdict(EXIT_ATTENTION, problems + notes)
     healthy = f"healthy: newest complete snapshot {facts.newest_complete}"
@@ -434,7 +437,7 @@ def _identity_problems(facts: StatusFacts) -> Iterator[str]:
     if named:
         yield (
             f"snapshot folders named for this machine ({facts.machine}) are not in its "
-            f"ledger: {_listed(named)}. Each is most likely this machine's own snapshot "
+            f"ledger: {listed_names(named)}. Each is most likely this machine's own snapshot "
             "that a run could not ledger (a failed promote confirm or ledger save, or a "
             "restore that started with an empty ledger): check it, and keep or delete it "
             "by hand. Only if a second machine uses the same label, edit "
@@ -448,15 +451,22 @@ def _named_for(name: str, machine: "str | None") -> bool:
     return machine is not None and parts is not None and parts.machine == machine
 
 
-def _listed(names: "list[str] | tuple[str, ...]") -> str:
-    """The first UNTRACKED_NAMED of *names*, then a count of the rest."""
+def listed_names(names: "Sequence[str]") -> str:
+    """The first UNTRACKED_NAMED of *names*, then a count of the rest.
+
+    The run line names its vanished sources the same way, so it stays one line however many.
+    """
     rest = len(names) - UNTRACKED_NAMED
     more = f" and {rest} more" if rest > 0 else ""
     return ", ".join(names[:UNTRACKED_NAMED]) + more
 
 
-def _notes(facts: StatusFacts) -> Iterator[str]:
-    """What is worth saying that is not a problem."""
+def _notes(facts: StatusFacts, last: RunRecord) -> Iterator[str]:
+    """What is worth saying that is not a problem, the last run's vanished sources included."""
+    if last.vanished:
+        count = len(last.vanished)
+        noun, label = ("item", "a failure") if count == 1 else ("items", "failures")
+        yield f"{count} {noun} vanished during the last run (not {label})"
     age = _age(facts.newest_complete, facts.now)
     pending = facts.upload == UPLOAD_PENDING
     # A snapshot dated after now is already a problem, never a pending upload inside its grace.
@@ -467,7 +477,7 @@ def _notes(facts: StatusFacts) -> Iterator[str]:
     if facts.untracked:
         yield (
             "the ledger does not track these snapshot folders, so this tool never prunes "
-            f"them: {_listed(facts.untracked)}"
+            f"them: {listed_names(facts.untracked)}"
         )
     if facts.other_machines:
         count = facts.other_machines

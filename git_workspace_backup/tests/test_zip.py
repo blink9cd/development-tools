@@ -21,6 +21,7 @@ import _fixtures as fx  # noqa: F401 - installs the src/ bootstrap
 import backup_drift as bd
 import backup_zip as bz
 from backup_fs import sha256_bytes
+from backup_vanish import root_identity
 
 #: How long a reader test waits before calling a read blocked. A refused FIFO returns at
 #: once; a blocked open never returns, so any generous bound tells the two apart.
@@ -348,6 +349,7 @@ class ZipTests(unittest.TestCase):
             files=(".zshrc", "swapped-fifo", "swapped-link"),
             symlinks=(),
             unreadable_dirs=(),
+            root=root_identity(self.home),
         )
         with (
             mock.patch.object(bz, "expand", return_value=found),

@@ -95,7 +95,7 @@ def installed_agent_from(data: bytes) -> InstalledAgent:
 
 
 def _launcher_client() -> "ModuleType | None":
-    """The launcher's client at this tool's monorepo root; None where there is none."""
+    """The launcher's client at this tool's enclosing-repository root; None when absent."""
     return load_launcher_client()
 
 

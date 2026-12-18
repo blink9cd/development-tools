@@ -103,7 +103,7 @@ class SeamTests(unittest.TestCase):
 
     def test_a_copy_under_other_folder_names_is_never_a_root(self) -> None:
         # The folder as many levels up as the layout has parts holds .git and a client,
-        # but the copy's own folders are not the monorepo's.
+        # but the copy's own folders do not match LAYOUT.
         if lf.real_client_file() is None:
             self.skipTest(lf.NO_CLIENT_HERE)
         lf.plant_client(self.tmp)

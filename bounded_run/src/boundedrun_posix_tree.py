@@ -54,7 +54,8 @@ from typing import NamedTuple
 #: The process-table snapshot: one row per process, the trailing ``=`` suppressing each header.
 #: ``-A`` and these four keywords are understood by BSD/macOS ``ps`` and procps alike; a ``ps``
 #: that refuses them (BusyBox, say) fails the snapshot, and the kill falls back to the root group.
-_PS_ARGV = ("ps", "-A", "-o", "pid=,ppid=,pgid=,stat=")
+_PS_BIN = "/bin/ps" if sys.platform == "darwin" else "ps"
+_PS_ARGV = (_PS_BIN, "-A", "-o", "pid=,ppid=,pgid=,stat=")
 
 #: Fields per ``_PS_ARGV`` row.
 _PS_FIELDS = 4

@@ -24,6 +24,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable, Sequence
 
+import boundedrun_cpu
 import boundedrun_memory
 from boundedrun_drain import (
     Clock,
@@ -45,12 +46,16 @@ def drain_contained(
     *,
     contain: Callable[[subprocess.Popen[_Stream]], None],
     release: Callable[[int], None],
+    cpu: boundedrun_cpu.CpuObserver | None = None,
 ) -> tuple[_Stream, _Stream]:
     """*contain* the registered *proc*, drain it under the bound, and *release* it after.
 
     With a *memory* bound the drain runs under its watchdog, which starts only now, once the
-    child is registered and contained, and stops when the drain ends.
+    child is registered and contained, and stops when the drain ends. A *cpu* observer is
+    hooked onto the reap first, so whichever ending reaps the child records its CPU seconds
+    (``boundedrun_cpu``).
     """
+    boundedrun_cpu.observe_reap(proc, cpu)
 
     def drain() -> tuple[_Stream, _Stream]:
         """The time-bounded drain, the whole of it when no memory bound is set."""

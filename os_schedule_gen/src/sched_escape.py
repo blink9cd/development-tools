@@ -43,6 +43,8 @@ JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _XML_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f]")
 #: The variable a builder's ``path_value`` sets, which no extra environment may set again.
 _PATH_VARIABLE = "PATH"
+#: A valid POSIX environment variable name (used by systemd, cron, and CLI --env).
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: No extra environment: read-only, so the default every call shares can never be changed.
 NO_ENVIRONMENT: Mapping[str, str] = MappingProxyType({})
 #: The plist key that names the app an agent belongs to. System Settings' Login Items
@@ -57,9 +59,14 @@ NO_APPS: Final[tuple[str, ...]] = ()
 def associated_entry(apps: Sequence[str]) -> dict[str, list[str]]:
     """The plist entry naming `apps`, or no entry at all for none.
 
-    Raises ValueError for an id that is not a non-blank string, so a layout read wrong
+    Raises ValueError for a bare string/bytes (which would iterate character by
+    character) or an id that is not a non-blank string, so a layout read wrong
     can never write a key that groups an agent under nothing.
     """
+    if isinstance(apps, (str, bytes)):
+        raise ValueError(
+            f"apps must be a sequence of bundle ids, not {type(apps).__name__}: {apps!r}"
+        )
     for app in apps:
         if not isinstance(app, str) or not app.strip():
             raise ValueError(
@@ -111,6 +118,15 @@ def refuse_command_breaks(
     refuse_line_breaks(**_named_values(python, script, args, more))
 
 
+def refuse_xml_controls(**values: Optional[str]) -> None:
+    """Raise ValueError, naming the field, for a value holding a Task XML control char."""
+    for name, value in values.items():
+        if value is not None and _XML_CONTROL.search(value) is not None:
+            raise ValueError(
+                f"{name} holds a control character a task cannot hold: {value!r}"
+            )
+
+
 def refuse_task_controls(
     python: str,
     script: Optional[str],
@@ -125,12 +141,9 @@ def refuse_task_controls(
     it is an ordinary argument character on a Windows command line. *task_name* is then
     held to its path shape by :func:`refuse_bad_task_name`.
     """
-    named = _named_values(python, script, args, {"task_name": task_name, **more})
-    for name, value in named.items():
-        if _XML_CONTROL.search(value) is not None:
-            raise ValueError(
-                f"{name} holds a control character a task cannot hold: {value!r}"
-            )
+    refuse_xml_controls(
+        **_named_values(python, script, args, {"task_name": task_name, **more})
+    )
     refuse_bad_task_name(task_name)
 
 
@@ -178,6 +191,51 @@ def launchd_environment(
     if _PATH_VARIABLE in environment:
         raise ValueError("the agent's PATH is path_value's; environment may not set it")
     return {**({_PATH_VARIABLE: path_value} if path_value else {}), **environment}
+
+
+def parse_env_pairs(pairs: Optional[Sequence[str]]) -> "dict[str, str] | str":
+    """Parse repeatable ``KEY=VAL`` entries or return a refusal message."""
+    env: dict[str, str] = {}
+    for pair in pairs or ():
+        key, sep, value = pair.partition("=")
+        if not sep:
+            return f"--env must be KEY=VAL: {pair!r}"
+        if ENV_NAME.fullmatch(key) is None:
+            return f"--env variable name is invalid: {key!r}"
+        if key == _PATH_VARIABLE:
+            return "--env may not set PATH; use --path-env instead"
+        if key in env:
+            return f"--env variable specified more than once: {key!r}"
+        env[key] = value
+    return env
+
+
+def validated_environment(
+    path_value: str, environment: Mapping[str, str]
+) -> "dict[str, str]":
+    """Merge *path_value* and *environment*, refusing PATH, bad names, and line breaks."""
+    merged = launchd_environment(path_value, environment)
+    for key, value in environment.items():
+        if ENV_NAME.fullmatch(key) is None:
+            raise ValueError(f"environment variable name is invalid: {key!r}")
+        refuse_line_breaks(**{f"environment[{key!r}]": value})
+    return merged
+
+
+def systemd_environment_lines(path_value: str, environment: Mapping[str, str]) -> str:
+    """Zero or more ``Environment=...`` lines for a systemd ``[Service]`` section."""
+    return "".join(
+        f"Environment={systemd_quote(f'{key}={value}', exec_word=False)}\n"
+        for key, value in validated_environment(path_value, environment).items()
+    )
+
+
+def cron_environment_prefix(path_value: str, environment: Mapping[str, str]) -> str:
+    """Inline ``KEY="val" `` prefix for a crontab command line."""
+    return "".join(
+        f"{key}={cron_quote(value)} "
+        for key, value in validated_environment(path_value, environment).items()
+    )
 
 
 def refuse_line_breaks(**values: str) -> None:

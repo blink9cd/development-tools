@@ -39,11 +39,11 @@ tests need; the tools themselves use the standard library alone.
 
 ## git_workspace_backup
 
-A remote holds only what was pushed to it. Every other branch, every stash entry and the
+A remote holds only what was pushed to it. Every other branch, every stash entry, and the
 gitignored files you could not rebuild live on one disk. Once a day this tool copies that set
 into a destination folder, normally in iCloud Drive:
 
-- every ref in the checkout (branches, tags, the stash), each linked worktree's `HEAD` and
+- every ref in the checkout (branches, tags, and the stash), each linked worktree's `HEAD`, and
   every stash entry's commit, as a git bundle;
 - the gitignored files you list, and the files you list under your home folder and under
   `~/.claude`, as one zip;
@@ -95,7 +95,7 @@ python git_workspace_backup/git_workspace_backup.py --mode verify --snapshot "$S
 ```
 
 The dry run prints the plan and writes nothing. Install writes a per-user launchd agent and
-loads it, recording the absolute paths of the interpreter, the script, the repository and the
+loads it, recording the absolute paths of the interpreter, the script, the repository, and the
 destination; if any of them moves, or you change `destination`, run install again. The agent
 runs daily at the install's `--time` and again at login, and loading it starts a run unless
 today already has a complete snapshot. Until the agent is installed and that run has recorded
@@ -108,7 +108,7 @@ restoring a snapshot, set `SNAPSHOT` to that snapshot folder's path and run veri
 
 There is one agent per account: its launchd label is fixed, so installing for a second
 repository replaces the agent the first install loaded, and backs up only the second. Install
-ends by naming the repository the agent now backs up. Every option, the exit codes and what
+ends by naming the repository the agent now backs up. Every option, the exit codes, and what
 status judges are in
 [`git_workspace_backup/git_workspace_backup.md`](git_workspace_backup/git_workspace_backup.md).
 
@@ -151,7 +151,7 @@ rm -r ~/.workspace_backup
 Uninstall stops and removes the agent, prints which repository it was backing up, and keeps
 every snapshot and all recorded state. The second command finishes the job by hand:
 `~/.workspace_backup` holds the run records, the ledger that pruning trusts, this machine's
-identity file, the staging folder runs build in and the agent's logs, never a finished
+identity file, the staging folder runs build in, and the agent's logs, never a finished
 snapshot. The tool keeps that folder readable by your account alone, and a run refuses one
 that another account owns or can write. Pruning happens in runs, and only through the ledger,
 so once it is gone no run prunes the snapshots already in the destination: they are yours to
@@ -206,7 +206,9 @@ destination = "~/Library/Mobile Documents/com~apple~CloudDocs/workspace-backup"
 ```
 
 The sample lists `settings.json` only to show the key's shape. Claude Code's `settings.json`
-can hold API keys in its `env` map; list it only when yours does not.
+can hold API keys in its `env` map; list it only when yours does not. If you do not use
+Claude Code or do not have `~/.claude/settings.json`, set `claude_files = []`, because a
+missing entry makes the run exit 1 as incomplete.
 
 #### Who chooses what leaves the machine
 
@@ -224,7 +226,7 @@ When the home folder holds Claude Code's auto-memory repositories, under
 the checkout's, on every run: no key turns it off, and with none there, nothing is.
 
 Never list a credential store, a `.env` file, a private key, or a `settings.json` whose `env`
-map holds keys, under any of `extras`, `claude_files` or `home_files`. A gitignored secret
+map holds keys, under any of `extras`, `claude_files`, or `home_files`. A gitignored secret
 belongs in `regenerable`, which records the decision not to back it up. The bundles and the
 archive are not encrypted: a snapshot is exactly as private as the destination folder, and
 whatever protection that folder's storage gives it is the only protection it has.
@@ -233,7 +235,7 @@ whatever protection that folder's storage gives it is the only protection it has
 
 Each snapshot carries its own `RESTORE.md`, rendered from its manifest: shell blocks that
 check the restore folder first, restore each bundle, check the recorded `HEAD`, store the stash
-entries back and unpack the archive. The guide's *Restoring a snapshot* section explains each
+entries back, and unpack the archive. The guide's *Restoring a snapshot* section explains each
 step. [`git_workspace_backup/samples/README.md`](git_workspace_backup/samples/README.md) renders
 one from the sample manifest without touching your machine. On a second machine, its note names
 the Claude files the archive holds, which describe the first machine's setup.

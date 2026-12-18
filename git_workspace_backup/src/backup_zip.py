@@ -12,6 +12,17 @@ else. Drift judges "backed up" by the same rules, so the archive holds exactly t
 drift calls covered, less those recorded as skipped or failed. A directory the walk cannot
 list is a failed item and the walk goes on: nothing beneath it vanishes unrecorded.
 
+A source that disappears while the run reads it is recorded as vanished, not failed. A tool
+that cleans up its own temporary files can delete a file between the walk listing it and the
+archive reading it, or delete the folder the walk was about to list. So when a member read
+or a listing below the root fails, ``backup_vanish`` judges the path: provably gone beneath
+the same root the walk started in means it vanished, and it is listed in ``vanished``, which
+never makes a snapshot incomplete. Anything else, a path still present that cannot be read, a
+read that outlived its bound, a path not provably gone, or a root removed or replaced after
+the walk, stays a failed item. The root is never vanished: a configured root that is missing
+was never there to lose. An entry whose every match vanished is a failed item too, so an
+entry cannot stop covering anything without a word.
+
 Nothing beneath a root is followed; the root itself is configuration, and may be a link. A
 symlink the pattern reaches (one it matches, or a directory link on the way to a match)
 is recorded and skipped, and a special file (a FIFO, a socket) is skipped. A member is read
@@ -48,6 +59,13 @@ from backup_drift import pattern_matches, pattern_reaches_beneath
 from backup_fs import read_bytes_bounded, read_regular_file, sha256_bytes
 from backup_json import is_safe_relative_name
 from backup_model import FailedItem, FileEntry
+from backup_vanish import (
+    ROOT_CHANGED_REASON,
+    Absence,
+    RootIdentity,
+    judge_absence,
+    root_identity,
+)
 
 #: Bound on reading one member. Whitelisted files are small config that reads in
 #: milliseconds; the bound is for the one that is not local (an iCloud-offloaded file
@@ -58,6 +76,9 @@ MEMBER_READ_TIMEOUT_S = 60.0
 #: reader reports both as the same None.
 UNREADABLE_MEMBER = "unreadable or timed out"
 _UNREADABLE_DIRECTORY = "unreadable directory: "
+#: The failure reason for an entry that matched files at the walk and archived none of them,
+#: because every one vanished before its read: the entry covered nothing this run.
+EVERY_MATCH_VANISHED = "every match vanished during the run"
 #: The failure reason for an entry whose only matches are excluded. The one file a run
 #: excludes is the machine identity file (backup_build), so the reason names it.
 ONLY_EXCLUDED = "matched only the machine identity file, which never travels"
@@ -90,11 +111,16 @@ class ZipSource:
 
 @dataclass(frozen=True)
 class ZipResult:
-    """What entered the archive, what failed, and which symlinks were skipped."""
+    """What entered the archive, what failed, which symlinks were skipped, and what vanished.
+
+    *vanished* names, as archive member names, each file or folder that disappeared while the
+    run read it.
+    """
 
     members: tuple[FileEntry, ...]
     failed: tuple[FailedItem, ...]
     skipped_symlinks: tuple[str, ...]
+    vanished: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,12 +129,17 @@ class Expansion:
 
     *files* are the regular files the pattern covers and *symlinks* the links it reaches,
     both sorted component by component. *unreadable_dirs* pairs each directory the walk
-    could not list with why; ``""`` names the root itself.
+    could not list with why; ``""`` names the root itself. *vanished_dirs* are the
+    directories below the root that were gone by the time the walk listed them. *root* is
+    the root's identity when the walk started, None when it was not a folder then: a later
+    read failure may count as vanished only beneath that same folder.
     """
 
     files: tuple[str, ...]
     symlinks: tuple[str, ...]
     unreadable_dirs: tuple[tuple[str, str], ...]
+    vanished_dirs: tuple[str, ...] = ()
+    root: "RootIdentity | None" = None
 
 
 def expand(root: Path, pattern: str) -> Expansion:
@@ -144,7 +175,10 @@ def write_zip(out: Path, sources: Sequence[ZipSource]) -> ZipResult:
             for pattern in source.patterns:
                 writer.add_pattern(source, pattern)
     return ZipResult(
-        tuple(writer.members), tuple(writer.failed), tuple(sorted(writer.skipped))
+        tuple(writer.members),
+        tuple(writer.failed),
+        tuple(sorted(writer.skipped)),
+        tuple(writer.vanished),
     )
 
 
@@ -169,9 +203,12 @@ class _PatternWalk:
     def __init__(self, root: Path, pattern: str) -> None:
         self._root = root
         self._pattern = pattern
+        # Taken before anything is listed, so every later judgment is held to this folder.
+        self._identity = root_identity(root)
         self._files: list[str] = []
         self._symlinks: list[str] = []
         self._unreadable: list[tuple[str, str]] = []
+        self._vanished: list[str] = []
 
     def visit(self, rel_dir: str) -> list[str]:
         """Classify one directory's entries; return its subdirectories worth descending."""
@@ -183,8 +220,22 @@ class _PatternWalk:
                 rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
                 self._classify(entry, rel, subdirs)
         except OSError as exc:
-            self._unreadable.append((rel_dir, exc.strerror or str(exc)))
+            self._record_unlisted(rel_dir, exc.strerror or str(exc))
         return subdirs
+
+    def _record_unlisted(self, rel_dir: str, reason: str) -> None:
+        """File a folder the walk could not list as vanished or unreadable."""
+        verdict = (
+            judge_absence(self._root, rel_dir, self._identity)
+            if rel_dir
+            else Absence.PRESENT
+        )
+        if verdict is Absence.VANISHED:
+            self._vanished.append(rel_dir)
+        elif verdict is Absence.ROOT_CHANGED:
+            self._unreadable.append((rel_dir, ROOT_CHANGED_REASON))
+        else:
+            self._unreadable.append((rel_dir, reason))
 
     def expansion(self) -> Expansion:
         """What the walk found."""
@@ -192,6 +243,8 @@ class _PatternWalk:
             _by_component(self._files),
             _by_component(self._symlinks),
             tuple(self._unreadable),
+            tuple(self._vanished),
+            self._identity,
         )
 
     def _classify(self, entry: os.DirEntry[str], rel: str, subdirs: list[str]) -> None:
@@ -231,6 +284,7 @@ class _ArchiveWriter:
         self.members: list[FileEntry] = []
         self.failed: list[FailedItem] = []
         self.skipped: set[str] = set()
+        self.vanished: list[str] = []
 
     def add_pattern(self, source: ZipSource, pattern: str) -> None:
         """Archive what *pattern* covers under *source*, recording each failure."""
@@ -242,6 +296,8 @@ class _ArchiveWriter:
             return
         for rel_dir, reason in found.unreadable_dirs:
             self._fail_directory(source.prefix, rel_dir, reason)
+        for rel_dir in found.vanished_dirs:
+            self._record_vanished(f"{source.prefix}/{rel_dir}")
         self.skipped.update(
             name for _, name in self._safely_named(source, found.symlinks)
         )
@@ -251,8 +307,12 @@ class _ArchiveWriter:
             reason = ONLY_EXCLUDED if found.files else "matched no files"
             self.failed.append(FailedItem(item, reason))
             return
-        for rel, name in self._safely_named(source, files):
-            self._add_file(source.root, rel, name)
+        vanished = [
+            self._add_file(source.root, rel, name, found.root)
+            for rel, name in self._safely_named(source, files)
+        ]
+        if vanished and all(vanished):
+            self.failed.append(FailedItem(item, EVERY_MATCH_VANISHED))
 
     def _fail_directory(self, prefix: str, rel_dir: str, reason: str) -> None:
         """Record an unlistable directory once, however many patterns reached it."""
@@ -260,6 +320,11 @@ class _ArchiveWriter:
         if name not in self._failed_directories:
             self._failed_directories.add(name)
             self.failed.append(FailedItem(name, f"{_UNREADABLE_DIRECTORY}{reason}"))
+
+    def _record_vanished(self, name: str) -> None:
+        """Record *name* as vanished once, however many patterns reached it."""
+        if name not in self.vanished:
+            self.vanished.append(name)
 
     def _safely_named(
         self, source: ZipSource, rels: Sequence[str]
@@ -274,18 +339,41 @@ class _ArchiveWriter:
                 self.failed.append(FailedItem(name, "unsafe archive member name"))
         return named
 
-    def _add_file(self, root: Path, rel: str, name: str) -> None:
-        """Write *rel* under *root* as member *name*, once, recording it with its hash."""
+    def _add_file(
+        self, root: Path, rel: str, name: str, identity: "RootIdentity | None"
+    ) -> bool:
+        """Write *rel* under *root* as member *name*, once; whether it vanished instead.
+
+        *identity* is the root's when the walk started.
+        """
         if name in self._written:
-            return  # two entries named the same file
+            return False  # two entries named the same file
         read = read_member(root, rel, MEMBER_READ_TIMEOUT_S)
         if read is None:
-            self.failed.append(FailedItem(name, UNREADABLE_MEMBER))
-            return
+            # Checked after the read, so a file deleted before or during it is told apart
+            # from one still there that could not be read in time.
+            return self._file_unread(root, rel, name, identity)
         data, status = read
         self._archive.writestr(_member_info(name, status), data)
         self._written.add(name)
         self.members.append(FileEntry(name, sha256_bytes(data), len(data)))
+        return False
+
+    def _file_unread(
+        self, root: Path, rel: str, name: str, identity: "RootIdentity | None"
+    ) -> bool:
+        """Record a member whose read failed as vanished or failed; whether it vanished."""
+        verdict = judge_absence(root, rel, identity)
+        if verdict is Absence.VANISHED:
+            self._record_vanished(name)
+            return True
+        reason = (
+            ROOT_CHANGED_REASON
+            if verdict is Absence.ROOT_CHANGED
+            else UNREADABLE_MEMBER
+        )
+        self.failed.append(FailedItem(name, reason))
+        return False
 
 
 def _member_info(name: str, status: os.stat_result) -> zipfile.ZipInfo:

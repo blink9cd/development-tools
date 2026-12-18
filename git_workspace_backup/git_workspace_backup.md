@@ -40,9 +40,9 @@ before machine identity: it still reads as a snapshot, naming no machine, and ro
 | --- | --- |
 | `workspace.bundle` | every ref under `refs/` in the primary checkout (branches, tags, the stash), each linked worktree's HEAD, and every stash entry's commit |
 | `memory/<slug>.bundle` | one per auto-memory repository under the Claude home's `projects/<slug>/memory` that has refs; one with none is skipped |
-| `extras.zip` | the files the `extras`, `claude_files` and `home_files` lists match, under the prefixes `workspace/`, `claude/` and `home/` |
+| `extras.zip` | the files the `extras`, `claude_files`, and `home_files` lists match, under the prefixes `workspace/`, `claude/`, and `home/` |
 | `RESTORE.md` | this snapshot's restore procedure, rendered from its manifest |
-| `MANIFEST.json` | what the snapshot claims about itself: the machine that took it, each file's hash and size, each bundle's refs, HEAD, worktree heads and stash entries, each archive member's hash, failed items, dirty worktrees, skipped symlinks and unclassified ignored paths |
+| `MANIFEST.json` | what the snapshot claims about itself: the machine that took it, each file's hash and size, each bundle's refs, HEAD, worktree heads, and stash entries, each archive member's hash, failed items, vanished sources (only when there are any), dirty worktrees, skipped symlinks, and unclassified ignored paths |
 
 Uncommitted changes in any worktree are listed in the manifest, by worktree directory name and
 changed-path count, and never captured.
@@ -52,6 +52,54 @@ is. A bundle that fails, because a git query failed or the bundle lacks a ref it
 is a failed item rather than a bundle. When its file was written anyway, the file is kept in the
 snapshot and named in the failure reason, but it is not listed among the bundles, so neither
 verification nor `RESTORE.md` uses it.
+
+### Vanished sources are not failures
+
+A source that disappears while the run reads it is recorded as **vanished**, apart from the
+failed items, and does not make the snapshot incomplete. The class exists because tools that
+clean up their own temporary files run beside the 06:00 backup: a fuzzing sweep still creating
+and deleting files in its `work/` folder once made the run incomplete over a file that no longer
+existed, and `status` then read the newest complete snapshot as stale for a day. Counting a
+file its owner deleted as a loss only teaches the reader to ignore the warning.
+
+The class has three known limits, each a gap of one snapshot rather than a loss:
+
+- A file renamed between the walk and its read is also gone from the name the walk listed, so
+  it is classed vanished, not failed. Its content is not in that snapshot; the next run finds
+  it under its new name, so the gap is one day. A file saved by deleting and re-creating it
+  (a non-atomic save) that lands exactly as it is read is the same case.
+- A folder below a root that is itself a mount point, unmounted mid-run, leaves an empty
+  folder on the root's device, so its files read as cleanly gone. Supporting a pattern
+  that crosses a mount point would require the walk to record each folder's device.
+- The root's identity is its device and inode. On APFS an inode is not reused by a folder
+  deleted and re-created mid-run; on a filesystem that reuses inode numbers it could be, and
+  the members would read as vanished rather than as a changed root.
+
+The test is strict, and biased toward failure. When a pattern's walk starts, the root's device
+and inode are recorded. When a member read, or the listing of a folder below a root, fails, the
+path is judged the way the read opens it: the root is opened (a link there is followed, since
+the root is configuration) and must still be the same folder, and the path beneath it is
+checked one component at a time relative to that root, following no link. Only a path provably
+gone (it no longer exists, or a folder above it no longer exists or is no longer a folder) is
+vanished; that also covers a file that vanished between the walk listing it and the read
+opening it. Everything else stays a failed item exactly as before: a path still present that
+cannot be read, a read that outlived its bound on a file still there, a link on the way (a
+loop included), a permission error, or a check that itself outlives its bound (a hung mount).
+A root removed or replaced by another folder after the walk fails each of its items with the
+reason `source root changed or gone during the run`, rather than making every one of them look
+gone. A missing root is never vanished: a configured root that is not there was never there to
+lose.
+
+An entry must still cover something. One whose every match vanished before the walk reached it
+fails as matching no files, and one whose every match vanished between the walk and the reads
+fails as `every match vanished during the run`. Either way the run is incomplete.
+
+Vanished names are listed in full in `MANIFEST.json`'s and the run record's `vanished` key,
+which is left out when nothing vanished (so earlier manifests and records still read). The
+printed line and the run record's detail name only the first few (`UNTRACKED_NAMED` in
+`src/backup_status.py`) and count the rest, for example
+`1 vanished item(s): home/<folder>/work/<file>`. `status` reports such a run as complete and
+adds one note with the count.
 
 ## How a run works
 
@@ -271,20 +319,20 @@ agent with a minimal environment rather than a login shell's. Its output and err
 
 **Through the Toolkit Launcher, where there is one.** launchd keys a Python agent's launch
 constraint on the interpreter's code hash, so an interpreter upgrade can stop the agent's next
-launch. Where the checkout holding this script also holds the workspace's stably signed launcher
-(`utilities/stable_launcher`), install asks that launcher's `locate` whether it is healthy and,
-when it is, writes the launcher form: the launcher is the program, handed `--python`, `--script`
+launch. Where the checkout holding this script also holds an optional, unshipped stably signed
+launcher (`utilities/stable_launcher`), install asks that launcher's `locate` whether it is healthy and,
+when it is, writes the launcher form: the launcher is the program, handed `--python`, `--script`,
 and `--`, then the agent's own arguments, with the script's folder named as the working
 directory. A launcher present but not healthy refuses install, dry runs included, with exit 2
 and a line saying to reinstall the launcher, or, when the launcher's allowlist refused the
 pair, to re-run with the virtual environment's `<venv>/bin/python` from the checkout the launcher
 was installed from, since a reinstall would not change that answer. Where the checkout holds none (off macOS, before
-the launcher is installed there, or in a copy of this tool outside the workspace), install
-writes the direct form exactly as it always has. The client is found with no search
+the launcher is installed there, or in this standalone repository), install
+writes the direct form. The client is found with no search
 upward, and imported by location rather than by name, in `src/backup_launcher.py`: only
-under the root this tool sits under at its exact monorepo layout
-(`projects/development_tools/git_workspace_backup/...`), taken only when that root holds
-`.git`. An export lays the tool out under other folder names and a downloaded copy holds no
+under an enclosing-repository root where this tool sits at the exact layout
+`projects/development_tools/git_workspace_backup/...`, taken only when that root holds
+`.git`. A standalone clone uses different folder names and a downloaded archive holds no
 `.git`, so a launcher planted above either is never used. Install passes the
 interpreter it runs under exactly as spelled, so one the launcher did not allowlist (a
 `python3` beside the `python` it records) fails `locate` rather than being quietly accepted.
@@ -371,7 +419,7 @@ or a value it does not recognize, is a problem, never health. Its thresholds are
 problem and then any notes, when:
 
 - the last run failed or was incomplete, or it was skipped while the newest snapshot the ledger
-  holds is incomplete;
+  holds is incomplete (a vanished source is neither: see *Vanished sources are not failures*);
 - launchd reports the agent's state as unknown;
 - launchd keys the loaded agent's launch constraint on its program's code hash, so the next
   interpreter upgrade stops its next launch: the line is `launchd_agent`'s
@@ -499,7 +547,8 @@ quietly stops covering something. The identity file is never archived, so an ent
 nothing else is a failed item whose reason says it matched only the machine identity file, which
 never travels. Nothing below a root is followed: a symlink a pattern reaches
 is recorded and skipped, and special files such as FIFOs are never read. Each member read is
-bounded, so a stalled iCloud-offloaded file costs one failed item rather than the run.
+bounded, so a stalled iCloud-offloaded file costs one failed item rather than the run. A file
+deleted before its read is vanished, not failed (*Vanished sources are not failures*).
 
 The drift check lists the primary checkout's gitignored paths with `git status --ignored=matching`.
 A path neither `extras` nor `regenerable` covers is recorded in the manifest, and `status` fails
@@ -639,7 +688,7 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | Module | Responsibility |
 | --- | --- |
 | `src/backup_proc.py` | the one bounded subprocess seam, and every command's timeout |
-| `src/backup_fs.py` | atomic writes, hashing (a stall-bounded hasher included), bounded reads, the regular-file reader beneath a root |
+| `src/backup_fs.py` | atomic writes, hashing (a stall-bounded hasher included), bounded reads and calls, the regular-file reader beneath a root |
 | `src/backup_model.py` | the frozen records and their constants |
 | `src/backup_machine.py` | this machine's identity: the label a host name gives, and the file that keeps it |
 | `src/backup_json.py` | strict JSON readers, the record envelope, the safe-name rule |
@@ -651,6 +700,7 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | `src/backup_drift.py` | the ignored-path listing, and the pattern rules every list follows |
 | `src/backup_bundle.py` | one bundle with its refs, worktree heads and stash entries; dirty worktrees |
 | `src/backup_zip.py` | the whitelisted `extras.zip` |
+| `src/backup_vanish.py` | whether a source the archive could not read is provably gone beneath its unchanged root |
 | `src/backup_build.py` | the memory step and build orchestration |
 | `src/backup_verify.py` | verification by mirror clone and `fsck`; the archive check; file hashes |
 | `src/backup_seal.py` | verification scratch, then `RESTORE.md` and `MANIFEST.json` |

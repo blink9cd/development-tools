@@ -89,7 +89,9 @@ class DailyTriggerTests(unittest.TestCase):
             execution_limit="PT10M",
         )
         root = ET.fromstring(xml)
-        triggers = [child.tag for child in root.find(f"{_NS}Triggers") or ()]
+        container = root.find(f"{_NS}Triggers")
+        assert container is not None
+        triggers = [child.tag for child in container]
         self.assertEqual(triggers, [f"{_NS}CalendarTrigger", f"{_NS}LogonTrigger"])
 
     def test_no_working_directory_omits_the_element(self) -> None:

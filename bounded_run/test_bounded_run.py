@@ -148,6 +148,17 @@ class RunBoundedTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0)
         self.assertIn("no stdin", done.stdout)
 
+    def test_refuses_non_finite_or_non_positive_timeout_before_spawning(self) -> None:
+        # Regression: NaN/inf/<=0 reached Popen first and could leave an orphaned child.
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(timeout=bad):
+                with self.assertRaises(ValueError):
+                    bounded_run.run_bounded([sys.executable, "-c", "pass"], timeout=bad)
+                with self.assertRaises(ValueError):
+                    bounded_run.run_bounded_bytes(
+                        [sys.executable, "-c", "pass"], timeout=bad
+                    )
+
     def test_does_not_leak_the_callers_stdin_to_the_child(self) -> None:
         # The EL9 failure this guards: `dnf` reads whatever stdin it inherits. A probe launched
         # from a script delivered on stdin (`ssh host "bash -s" < script`, `curl ... | bash`)
@@ -424,6 +435,7 @@ _TESTS = Path(__file__).resolve().parent / "tests"
 #: Per-file floors. A test deleted from a grouped suite drops its file below its floor and fails
 #: here, rather than the suite shrinking unnoticed. Raise a floor when adding tests.
 _MIN_GROUPED_TESTS_BY_FILE = {
+    "test_cpu_observer.py": 13,
     "test_drain_clock.py": 15,
     "test_drain_entry_window.py": 3,
     "test_drain_interrupt.py": 6,

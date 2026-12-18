@@ -8,6 +8,10 @@ destination. That rule is the manifest's relative-name rule plus "no ``/``", bui
 same predicate so the two cannot disagree about what escapes. It also refuses a name that
 appears twice, which this tool never writes: an incoming and a promoted row of one name would
 plan it as a leftover, and a leftover is deleted without a manifest proof.
+
+The run record's ``vanished`` list is optional, as the manifest's is: left out when the run
+lost nothing that way, and read as empty when absent, so records written before it existed
+still read.
 """
 
 from __future__ import annotations
@@ -28,7 +32,12 @@ from backup_json import (
     relative_posix_name,
     require_keys,
 )
-from backup_manifest import failed_item
+from backup_manifest import (
+    VANISHED_KEY,
+    failed_item,
+    vanished_names,
+    without_empty_vanished,
+)
 from backup_model import (
     LEDGER_STATES,
     OUTCOMES,
@@ -120,15 +129,17 @@ def newest_complete_name(ledger: Ledger) -> "str | None":
 
 
 def run_record_to_json(record: RunRecord) -> str:
-    """The run record in this tool's envelope as stable JSON."""
-    return envelope_to_json(asdict(record))
+    """The run record in this tool's envelope as stable JSON; no ``vanished`` when none did."""
+    return envelope_to_json(without_empty_vanished(asdict(record)))
 
 
 # fuzz-target
 def parse_run_record(data: bytes) -> "RunRecord | None":
     """The run record in *data*, or None when it is not exactly this tool's schema."""
     try:
-        obj = open_envelope(data, _RUN_RECORD_KEYS)
+        obj = open_envelope(
+            data, _RUN_RECORD_KEYS - {VANISHED_KEY}, optional=frozenset({VANISHED_KEY})
+        )
         outcome = get_str(obj, "outcome")
         if outcome not in OUTCOMES:
             return None
@@ -138,6 +149,7 @@ def parse_run_record(data: bytes) -> "RunRecord | None":
             detail=get_str(obj, "detail"),
             snapshot=get_optional_str(obj, "snapshot"),
             failed=get_list(obj, "failed", failed_item),
+            vanished=vanished_names(obj),
         )
     except ShapeError:
         return None

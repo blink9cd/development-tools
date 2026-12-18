@@ -33,7 +33,7 @@ def systemd_unit_dir(home: Path, environ: "dict[str, str] | None" = None) -> Pat
     """
     env = os.environ if environ is None else environ
     base = env.get("XDG_CONFIG_HOME")
-    root = Path(base) if base else home / ".config"
+    root = Path(base) if base and Path(base).is_absolute() else home / ".config"
     return root / "systemd" / "user"
 
 

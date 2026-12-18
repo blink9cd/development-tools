@@ -92,7 +92,7 @@ class WritesTests(CliTestCase):
         self.assertIn(r"<URI>\job</URI>", text)
         self.assertIn("<Description>Scheduled job job</Description>", text)
         self.assertIn("<StartBoundary>2026-01-05T06:30:00</StartBoundary>", text)
-        self.assertIn("<ExecutionTimeLimit>PT180M</ExecutionTimeLimit>", text)
+        self.assertIn("<ExecutionTimeLimit>PT240M</ExecutionTimeLimit>", text)
         self.assertIn("<LogonType>S4U</LogonType>", text)
         self.assertIn("<ScheduleByDay>", text)
         self.assertNotIn("WorkingDirectory", text)
@@ -202,6 +202,22 @@ class ExistingDestinationTests(CliTestCase):
             (self.folder / "job.timer").read_text(encoding="utf-8"), "keep\n"
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_a_dangling_symlink_is_refused_without_force_and_replaced_with_force(
+        self,
+    ) -> None:
+        target = self.folder / "absent-target"
+        link = self.folder / "job.crontab"
+        os.symlink(target, link)
+        refused = self.run_cli("--target", "cron")
+        self.assertEqual(refused.code, 1)
+        self.assertTrue(os.path.islink(link))
+        self.assertFalse(target.exists())
+        forced = self.run_cli("--target", "cron", "--force")
+        self.assertEqual(forced.code, 0, forced.err)
+        self.assertFalse(os.path.islink(link))
+        self.assertFalse(target.exists())
+
 
 class WriteFailureTests(CliTestCase):
     """Exit 2 when a file cannot be written, with no temporary file left behind."""
@@ -268,9 +284,11 @@ class BadInputTests(CliTestCase):
             with self.subTest(value=value):
                 self.assert_refused(self.run_cli("--time", value), "--time")
 
-    def test_a_missing_output_directory(self) -> None:
-        missing = str(self.folder / "absent")
-        self.assert_refused(self.run_cli("--output-dir", missing), "--output-dir")
+    def test_a_missing_output_directory_is_created(self) -> None:
+        missing = self.folder / "absent"
+        result = self.run_cli("--target", "cron", "--output-dir", str(missing))
+        self.assertEqual(result.code, 0, result.err)
+        self.assertTrue((missing / "job.crontab").is_file())
 
     def test_a_bad_start_date_or_time_limit(self) -> None:
         for value in ("2026-13-01", "2026-1-5", "20260105", "soon"):
@@ -298,7 +316,7 @@ class BadInputTests(CliTestCase):
     def test_a_missing_required_option(self) -> None:
         result = self.run_cli("--name", "job", base=False)
         self.assertEqual(result.code, 2)
-        self.assertIn("--time", result.err)
+        self.assertIn("--program", result.err)
 
     def test_a_line_break_names_the_option_that_carried_it(self) -> None:
         for option in (
@@ -370,7 +388,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn("no escape", text)
 
     def test_help_shows_the_time_limit_default(self) -> None:
-        self.assertIn("180", sa.build_parser().format_help())
+        self.assertIn("240", sa.build_parser().format_help())
 
     def test_help_shows_no_default_a_person_could_not_type(self) -> None:
         # The other options say what leaving them out means; a bare False or None

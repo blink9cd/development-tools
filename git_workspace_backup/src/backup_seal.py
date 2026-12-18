@@ -16,7 +16,8 @@ failed item, so the record says what went wrong.
 The records are RESTORE.md, then MANIFEST.json, written atomically. Every staged file is hashed
 first, and one that cannot be, or a document that refuses to render, joins the failed
 items before ``complete`` is decided: nothing is left out of the manifest unrecorded, and the
-completeness RESTORE.md states is the manifest's. The document's entry and the manifest's
+completeness RESTORE.md states is the manifest's. The build's vanished sources are listed in
+the manifest and play no part in ``complete``. The document's entry and the manifest's
 bytes come from what was written, which is also what the run's read-back and prune compare.
 """
 
@@ -130,6 +131,7 @@ def _unlisted_manifest(
         failed=tuple(failed),
         skipped_symlinks=build.skipped_symlinks,
         unclassified_ignored=build.unclassified_ignored,
+        vanished=build.vanished,
     )
 
 

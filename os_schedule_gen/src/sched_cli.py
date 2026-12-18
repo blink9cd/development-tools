@@ -32,9 +32,20 @@ sys.path.insert(0, str(_UTILITIES / "stdio_utf8"))
 
 import os_schedule_gen as sa  # noqa: E402 - the builders this front end renders through
 import stdio_utf8  # noqa: E402 - reached by the insert above
-from sched_daily import DailySchedule, parse_daily_time  # noqa: E402
-from sched_escape import JOB_NAME  # noqa: E402
-from sched_weekly import WeeklySchedule  # noqa: E402
+from sched_daily import (  # noqa: E402
+    MAX_INTERVAL_MINUTES,
+    MIN_INTERVAL_MINUTES,
+    DailySchedule,
+    HourlySchedule,
+    IntervalSchedule,
+    parse_daily_time,
+)
+from sched_escape import JOB_NAME, parse_env_pairs  # noqa: E402
+from sched_weekly import (  # noqa: E402
+    MultiDaySchedule,
+    WeeklySchedule,
+    resolve_cli_schedule,
+)
 
 #: The artifacts the CLI can write, in the order they are rendered and printed.
 TARGETS = ("task-xml", "systemd", "launchd", "cron")
@@ -66,25 +77,25 @@ _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 # Line breaks written in: the parent's formatter keeps them, as it must for the epilog.
 DESCRIPTION = (
-    "Render one weekly or daily schedule into the files each platform's scheduler\n"
-    "reads (Task Scheduler XML, a systemd .service/.timer pair, a launchd plist and a\n"
-    "crontab line) and write them into --output-dir. It installs nothing."
+    "Render one schedule into the files each platform's scheduler reads (Task Scheduler\n"
+    "XML, a systemd .service/.timer pair, a launchd plist, and a crontab line) and write\n"
+    "them into --output-dir (created if missing) or to --stdout. It installs nothing."
 )
 EPILOG = """\
-Prerequisites: none beyond an existing --output-dir. Run it, then register each file
-with its own scheduler yourself (schtasks /Create /XML, systemctl --user enable,
+Prerequisites: none; --output-dir is created if missing. Run it, then register each
+file with its own scheduler yourself (schtasks /Create /XML, systemctl --user enable,
 launchctl bootstrap, crontab); this tool never installs or starts anything.
 
 Exit codes:
-  0  every file was written; stdout lists one path per line
+  0  every file was written (or printed to --stdout)
   1  a destination already exists and --force was not given; nothing was written
-  2  bad input (an option refused, a missing --output-dir, a value a format cannot
-     hold) or a file could not be written; the reason is on stderr
+  2  bad input (an option refused, a non-directory --output-dir, a value a format
+     cannot hold) or a file could not be written; the reason is on stderr
 
 An argument starting with "-" is given with "=": --arg=--mode.
 
 Task Scheduler expands %%NAME%% environment references in the task's command, its
-arguments and its working directory, and offers no escape for them: a literal
+arguments, and its working directory, and offers no escape for them: a literal
 %%NAME%% in a Task XML value is replaced when the task runs.
 
 Example (daily at 02:30, every target, into ./out):
@@ -95,18 +106,31 @@ Example (daily at 02:30, every target, into ./out):
 #: Each option's ``--help`` text, keyed short; the parent binds them to the options.
 HELP = {
     "name": (
-        "Job name: the systemd unit, the launchd Label, the task \\<name> and every "
-        "file name. Letters, digits, '.', '_' and '-' only, starting with a letter "
+        "Job name: the systemd unit, the launchd Label, the task \\<name>, and every "
+        "file name. Letters, digits, '.', '_', and '-' only, starting with a letter "
         "or digit."
     ),
-    "time": "24-hour time of day it fires.",
-    "day": "Fire weekly on this day; it fires every day when omitted.",
+    "time": "24-hour time of day it fires (required unless --every-hour or --every-minutes).",
+    "day": "Fire weekly on this day, repeatable; fires every day when omitted.",
+    "hourly": (
+        "Fire every hour at --time's minute (or :00 when --time is omitted; "
+        "cannot be combined with --day or --every-minutes)."
+    ),
+    "interval": (
+        f"Repeat every N minutes ({MIN_INTERVAL_MINUTES}..{MAX_INTERVAL_MINUTES}); "
+        "cannot be combined with --time, --day, or --every-hour."
+    ),
     "program": "The executable to run.",
     "arg": (
         "One argument word for the program, repeatable, in order. Write a word "
         "starting with '-' as --arg=--mode."
     ),
-    "out": "An existing directory the files are written into.",
+    "env": (
+        "Environment variable KEY=VAL, repeatable (systemd, launchd, cron; refused for "
+        "task-xml). Use --path-env for PATH."
+    ),
+    "out": "Directory the files are written into (created if missing).",
+    "stdout": "Print rendered output to stdout instead of writing files.",
     "target": "An artifact to write, repeatable; all four when omitted.",
     # The parser gives --force a default of None, not False, so the formatter hides it
     # as it hides every other unset default.
@@ -120,7 +144,7 @@ HELP = {
         "scheduler's own default when omitted. Must be absolute; systemd and cron "
         "need a POSIX one."
     ),
-    "path": "PATH for the job under systemd, launchd and cron; inherited when omitted.",
+    "path": "PATH for the job under systemd, launchd, and cron; inherited when omitted.",
     "logs": (
         "An absolute directory for launchd's StandardOutPath and StandardErrorPath, "
         "<DIR>/<name>.out.log and .err.log; launchd discards the output when omitted."
@@ -133,7 +157,9 @@ HELP = {
     "start": "The task's StartBoundary date, 'not before'; today when omitted.",
 }
 
-Schedule = Union[WeeklySchedule, DailySchedule]
+Schedule = Union[
+    WeeklySchedule, MultiDaySchedule, DailySchedule, HourlySchedule, IntervalSchedule
+]
 Files = List[Tuple[str, bytes]]
 
 
@@ -141,7 +167,7 @@ def job_name(value: str) -> str:
     """The argparse ``type=`` for ``--name``: :data:`sched_escape.JOB_NAME`'s set."""
     if JOB_NAME.fullmatch(value) is None:
         raise argparse.ArgumentTypeError(
-            f"use letters, digits, '.', '_' and '-' only, starting with a letter or "
+            f"use letters, digits, '.', '_', and '-' only, starting with a letter or "
             f"digit: {value!r}"
         )
     return value
@@ -178,11 +204,18 @@ def positive_int(value: str) -> int:
     return number
 
 
-def existing_dir(value: str) -> Path:
-    """The argparse ``type=`` for ``--output-dir``: a directory that already exists."""
-    if not Path(value).is_dir():
-        raise argparse.ArgumentTypeError(f"not an existing directory: {value!r}")
-    return Path(value)
+def interval_minutes(value: str) -> int:
+    """The argparse ``type=`` for ``--every-minutes``: 1..1440."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if not MIN_INTERVAL_MINUTES <= number <= MAX_INTERVAL_MINUTES:
+        raise argparse.ArgumentTypeError(
+            f"not a whole number from {MIN_INTERVAL_MINUTES} to "
+            f"{MAX_INTERVAL_MINUTES}: {value!r}"
+        )
+    return number
 
 
 def _prog() -> str:
@@ -198,13 +231,17 @@ def _refuse(message: str) -> int:
 
 def _line_break_refusal(args: argparse.Namespace) -> Optional[str]:
     """The refusal for the first option holding a line break or NUL, or None."""
-    values = [
-        ("--program", args.program),
-        ("--description", args.description),
-        ("--working-directory", args.working_directory),
-        ("--path-env", args.path_env),
-        ("--log-dir", args.log_dir),
-    ] + [("--arg", word) for word in args.arg or ()]
+    values = (
+        [
+            ("--program", args.program),
+            ("--description", args.description),
+            ("--working-directory", args.working_directory),
+            ("--path-env", args.path_env),
+            ("--log-dir", args.log_dir),
+        ]
+        + [("--arg", word) for word in args.arg or ()]
+        + [("--env", pair) for pair in args.env or ()]
+    )
     for option, value in values:
         if value is not None and any(char in value for char in _LINE_BREAKS):
             return f"{option} holds a line break or NUL: {value!r}"
@@ -237,8 +274,15 @@ def _with_option(message: str) -> str:
     return message
 
 
-def _task_xml(schedule: Schedule, args: argparse.Namespace, start: date) -> Files:
+def _task_xml(
+    schedule: Schedule, args: argparse.Namespace, start: date, env: Dict[str, str]
+) -> Files:
     """``<name>.xml``, UTF-16 with its byte-order mark, as ``schtasks /XML`` expects."""
+    if env:
+        raise ValueError(
+            "--env is not supported by Task Scheduler XML "
+            "(pass --target systemd --target launchd --target cron, or omit --env)"
+        )
     xml = sa.build_task_xml(
         schedule,
         args.program,
@@ -254,7 +298,9 @@ def _task_xml(schedule: Schedule, args: argparse.Namespace, start: date) -> File
     return [(f"{args.name}.xml", xml.encode("utf-16"))]
 
 
-def _systemd(schedule: Schedule, args: argparse.Namespace, start: date) -> Files:
+def _systemd(
+    schedule: Schedule, args: argparse.Namespace, start: date, env: Dict[str, str]
+) -> Files:
     """``<name>.service`` and ``<name>.timer``."""
     service, timer = sa.build_systemd_units(
         schedule,
@@ -266,6 +312,7 @@ def _systemd(schedule: Schedule, args: argparse.Namespace, start: date) -> Files
         args=tuple(args.arg or ()),
         working_directory=args.working_directory,
         time_limit_seconds=args.time_limit_minutes * 60,
+        environment=env,
     )
     return [
         (f"{args.name}.service", service.encode("utf-8")),
@@ -273,7 +320,9 @@ def _systemd(schedule: Schedule, args: argparse.Namespace, start: date) -> Files
     ]
 
 
-def _launchd(schedule: Schedule, args: argparse.Namespace, start: date) -> Files:
+def _launchd(
+    schedule: Schedule, args: argparse.Namespace, start: date, env: Dict[str, str]
+) -> Files:
     """``<name>.plist``, logging to ``<log-dir>/<name>.{out,err}.log`` when asked."""
     logs = PurePosixPath(args.log_dir) if args.log_dir is not None else None
     plist = sa.build_launchd_plist(
@@ -290,11 +339,14 @@ def _launchd(schedule: Schedule, args: argparse.Namespace, start: date) -> Files
             if logs is not None
             else None
         ),
+        environment=env,
     )
     return [(f"{args.name}.plist", plist)]
 
 
-def _cron(schedule: Schedule, args: argparse.Namespace, start: date) -> Files:
+def _cron(
+    schedule: Schedule, args: argparse.Namespace, start: date, env: Dict[str, str]
+) -> Files:
     """``<name>.crontab``: the one line, then a newline, as crontab(5) needs."""
     line = sa.build_cron_line(
         schedule,
@@ -303,11 +355,12 @@ def _cron(schedule: Schedule, args: argparse.Namespace, start: date) -> Files:
         args.path_env or "",
         args=tuple(args.arg or ()),
         working_directory=args.working_directory,
+        environment=env,
     )
     return [(f"{args.name}.crontab", (line + "\n").encode("utf-8"))]
 
 
-_RENDERERS: "Dict[str, Callable[[Schedule, argparse.Namespace, date], Files]]" = {
+_RENDERERS: "Dict[str, Callable[[Schedule, argparse.Namespace, date, Dict[str, str]], Files]]" = {
     "task-xml": _task_xml,
     "systemd": _systemd,
     "launchd": _launchd,
@@ -316,18 +369,31 @@ _RENDERERS: "Dict[str, Callable[[Schedule, argparse.Namespace, date], Files]]" =
 
 
 def _render_all(
-    schedule: Schedule, args: argparse.Namespace, start: date
-) -> "Union[List[Tuple[Path, bytes]], str]":
-    """Every chosen target's files under the output dir, or the refusal that stopped one."""
+    schedule: Schedule, args: argparse.Namespace, start: date, env: Dict[str, str]
+) -> "Union[Files, str]":
+    """Every chosen target's ``(name, bytes)`` pairs, or the refusal that stopped one."""
     chosen = [target for target in TARGETS if target in (args.target or TARGETS)]
-    files: "List[Tuple[Path, bytes]]" = []
+    files: Files = []
     for target in chosen:
         try:
-            rendered = _RENDERERS[target](schedule, args, start)
+            files += _RENDERERS[target](schedule, args, start, env)
         except ValueError as exc:
             return f"cannot render the {target} target: {_with_option(str(exc))}"
-        files += [(args.output_dir / name, data) for name, data in rendered]
     return files
+
+
+def _write_stdout(files: Files) -> int:
+    """Print rendered files to stdout, adding headers when more than one is emitted."""
+    for name, data in files:
+        text = data.decode("utf-16") if name.endswith(".xml") else data.decode("utf-8")
+        if name.endswith(".xml"):
+            text = text.replace('encoding="UTF-16"', 'encoding="UTF-8"', 1)
+        if len(files) > 1:
+            sys.stdout.write(f"--- {name} ---\n")
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+    return EXIT_WRITTEN
 
 
 def _create_temporary(path: Path) -> "Tuple[int, str]":
@@ -387,16 +453,24 @@ def run(args: argparse.Namespace, *, today: Callable[[], date] = date.today) -> 
     refusal = _line_break_refusal(args) or _relative_dir_refusal(args)
     if refusal is not None:
         return _refuse(refusal)
+    env = parse_env_pairs(args.env)
+    if isinstance(env, str):
+        return _refuse(env)
+    schedule = resolve_cli_schedule(
+        args.time, args.day, bool(args.every_hour), args.every_minutes
+    )
+    if isinstance(schedule, str):
+        return _refuse(schedule)
+    if not args.stdout and args.output_dir.exists() and not args.output_dir.is_dir():
+        return _refuse(f"--output-dir exists and is not a directory: {args.output_dir}")
     if args.description is None:
         args.description = f"Scheduled job {args.name}"
-    schedule: Schedule = (
-        args.time
-        if args.day is None
-        else WeeklySchedule(args.day, args.time.hour, args.time.minute)
-    )
-    files = _render_all(schedule, args, args.start_date or today())
-    if isinstance(files, str):
-        return _refuse(files)
+    rendered = _render_all(schedule, args, args.start_date or today(), env)
+    if isinstance(rendered, str):
+        return _refuse(rendered)
+    if args.stdout:
+        return _write_stdout(rendered)
+    files = [(args.output_dir / name, data) for name, data in rendered]
     existing = [path for path, _data in files if os.path.lexists(path)]
     if existing and not args.force:
         for path in existing:
@@ -406,6 +480,10 @@ def run(args: argparse.Namespace, *, today: Callable[[], date] = date.today) -> 
             file=sys.stderr,
         )
         return EXIT_EXISTS
+    try:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _refuse(f"could not create {args.output_dir}: {exc}")
     return _write_all(files)
 
 

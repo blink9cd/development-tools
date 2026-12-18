@@ -9,7 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sched_daily import DailySchedule, refuse_bad_clock
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+from sched_daily import (
+    DailySchedule,
+    HourlySchedule,
+    IntervalSchedule,
+    refuse_bad_clock,
+)
 
 #: The weekday names, in the order Task Scheduler spells them. Public because the
 #: caller's ``--day`` bounds itself to this tuple with argparse ``choices``, and a
@@ -109,6 +116,67 @@ class WeeklySchedule:
         return f"{self.minute} {self.hour} * * {self.cron_day_of_week}"
 
 
+@dataclass(frozen=True)
+class MultiDaySchedule:
+    """One clock time firing on one or more unique weekdays in ``DAYS``."""
+
+    weekdays: Tuple[str, ...]
+    hour: int
+    minute: int
+
+    def __post_init__(self) -> None:
+        """Refuse empty, unknown, or duplicate weekdays, or an invalid clock time."""
+        if not self.weekdays:
+            raise ValueError("weekdays must not be empty")
+        seen = set()
+        for day in self.weekdays:
+            if day not in DAYS:
+                raise ValueError(f"weekday must be one of {', '.join(DAYS)}: {day!r}")
+            if day in seen:
+                raise ValueError(f"duplicate weekday: {day!r}")
+            seen.add(day)
+        refuse_bad_clock(self.hour, self.minute)
+
+    @property
+    def hhmm(self) -> str:
+        """Zero-padded 24-hour ``HH:MM``."""
+        return f"{self.hour:02d}:{self.minute:02d}"
+
+    @property
+    def xml_day_element(self) -> str:
+        """Task Scheduler's ``<DaysOfWeek>`` child elements."""
+        return "".join(f"<{day} />" for day in self.weekdays)
+
+    @property
+    def systemd_on_calendar(self) -> str:
+        """The ``OnCalendar=`` value with comma-separated day abbreviations."""
+        tokens = ",".join(_SYSTEMD_DAYS[DAYS.index(day)] for day in self.weekdays)
+        return f"{tokens} {self.hhmm}"
+
+    @property
+    def _sunday_zero_days(self) -> List[int]:
+        """Sorted Sunday-zero weekday integers (0..6) for cron and launchd."""
+        return sorted((DAYS.index(day) + 1) % 7 for day in self.weekdays)
+
+    @property
+    def cron_fields(self) -> str:
+        """Five cron fields with comma-separated Sunday-zero day numbers."""
+        days = ",".join(str(day) for day in self._sunday_zero_days)
+        return f"{self.minute} {self.hour} * * {days}"
+
+    @property
+    def launchd_intervals(self) -> List[Dict[str, int]]:
+        """List of ``StartCalendarInterval`` dictionaries for launchd."""
+        return [
+            {
+                "Weekday": (DAYS.index(day) + 1) % 7,
+                "Hour": self.hour,
+                "Minute": self.minute,
+            }
+            for day in self.weekdays
+        ]
+
+
 def parse_schedule(day: str, time_hhmm: str) -> "WeeklySchedule | None":
     """The schedule from the CLI's ``--day``/``--time``; None when *time_hhmm* is invalid.
 
@@ -124,16 +192,51 @@ def parse_schedule(day: str, time_hhmm: str) -> "WeeklySchedule | None":
     return WeeklySchedule(weekday=day, hour=parsed.hour, minute=parsed.minute)
 
 
+Schedule = Union[
+    WeeklySchedule, MultiDaySchedule, DailySchedule, HourlySchedule, IntervalSchedule
+]
+
+
+def resolve_cli_schedule(
+    time: Optional[DailySchedule],
+    days: Optional[Sequence[str]],
+    every_hour: bool,
+    every_minutes: Optional[int],
+) -> "Union[Schedule, str]":
+    """Validate and build the schedule from CLI options, or return a refusal message."""
+    if every_minutes is not None:
+        if every_hour or days or time is not None:
+            return (
+                "--every-minutes cannot be combined with --time, --day, or --every-hour"
+            )
+        return IntervalSchedule(every_minutes)
+    if every_hour:
+        if days:
+            return "--every-hour cannot be combined with --day"
+        return HourlySchedule(time.minute if time is not None else 0)
+    if time is None:
+        return "--time is required unless --every-hour or --every-minutes is given"
+    if not days:
+        return time
+    ordered = tuple(day for day in DAYS if day in days)
+    if len(ordered) == 1:
+        return WeeklySchedule(ordered[0], time.hour, time.minute)
+    return MultiDaySchedule(ordered, time.hour, time.minute)
+
+
 def launchd_interval(
-    schedule: "WeeklySchedule | DailySchedule", every_hour: bool
-) -> "dict[str, int]":
+    schedule: "Union[WeeklySchedule, MultiDaySchedule, DailySchedule, HourlySchedule]",
+    every_hour: bool,
+) -> "Union[Dict[str, int], List[Dict[str, int]]]":
     """The ``StartCalendarInterval`` of *schedule*.
 
-    No ``Weekday`` for a daily one, and only the minute when *every_hour* asks for a run
-    each hour.
+    No ``Weekday`` for a daily one, only the minute for hourly, and a list of dicts
+    for :class:`MultiDaySchedule`.
     """
-    if every_hour:
+    if every_hour or isinstance(schedule, HourlySchedule):
         return {"Minute": schedule.minute}
+    if isinstance(schedule, MultiDaySchedule):
+        return schedule.launchd_intervals
     interval = {"Hour": schedule.hour, "Minute": schedule.minute}
     if isinstance(schedule, WeeklySchedule):
         interval = {"Weekday": schedule.launchd_weekday, **interval}

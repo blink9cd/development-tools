@@ -104,6 +104,9 @@ class Manifest:
     #: The label of the machine that took it (backup_machine); None for a snapshot taken
     #: before machine identity, whose manifest has no such field.
     machine: "str | None" = None
+    #: Sources that disappeared while the run read them (backup_zip): listed apart from
+    #: *failed*, since a file its owner deleted mid-run is no loss, and never incomplete.
+    vanished: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,3 +154,5 @@ class RunRecord:
     detail: str
     snapshot: "str | None"
     failed: tuple[FailedItem, ...]
+    #: The run's vanished sources, as its manifest lists them; none for most runs.
+    vanished: tuple[str, ...] = ()

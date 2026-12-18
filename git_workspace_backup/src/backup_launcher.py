@@ -5,12 +5,12 @@ Why this exists
 launchd keys a venv agent's launch constraint (its LWCR) on the interpreter's cdhash, so an
 interpreter upgrade kills the agent's next launch. Started through the stably signed
 launcher, the agent is keyed on the launcher's signing identity instead. The launcher lives
-in the workspace's ``utilities/stable_launcher``, which this tool does not ship: an export
-has no launcher, and must install the direct form exactly as before.
+at ``utilities/stable_launcher`` in an enclosing repository, which this tool does not ship:
+a standalone copy has no launcher, and must install the direct form exactly as before.
 
 So the launcher's client is never imported by name. :func:`load_launcher_client` looks for
 it under one root only, with no search upward: the folder as many levels above this module
-as its monorepo-relative path (:data:`LAYOUT`) has parts, taken only when this module sits at
+as its expected relative path (:data:`LAYOUT`) has parts, taken only when this module sits at
 exactly that path under it and it holds ``.git``. An export lays the tool out under other
 folder names, and a copy that is no checkout holds no ``.git``, so a same-named folder
 planted above either is never reached. No client found means the direct form; a client found
@@ -38,7 +38,7 @@ CLIENT_FOLDER = PurePosixPath("utilities/stable_launcher/src")
 CLIENT_MODULE = "launcher_client"
 #: What marks a checkout's root: a folder in a primary checkout, a file in a linked worktree.
 _CHECKOUT_MARKER = ".git"
-#: This module's path relative to the monorepo root: the only layout a root is taken from.
+#: Expected path relative to the enclosing-repository root: the only layout accepted.
 LAYOUT = PurePosixPath(
     "projects/development_tools/git_workspace_backup/src/backup_launcher.py"
 )
@@ -49,7 +49,7 @@ NO_CLIENT = "launcher form, but launcher_client is not in this tree"
 
 
 def launcher_root(location: Path) -> "Path | None":
-    """The monorepo root holding *location*, or None: never a search upward.
+    """The enclosing-repository root holding *location*, or None: never a search upward.
 
     The root is the folder as many levels above *location* as :data:`LAYOUT` has parts,
     taken only when *location* is exactly that path under it, part for part, and it holds
@@ -63,7 +63,7 @@ def launcher_root(location: Path) -> "Path | None":
 
 
 def load_launcher_client() -> "ModuleType | None":
-    """The launcher client at this module's monorepo root, imported; None when it has none.
+    """The launcher client at this module's enclosing-repository root, imported; None when absent.
 
     Looked up in its own folder first, so a missing client reads as missing rather than as
     a same-named module found elsewhere on sys.path.
@@ -93,7 +93,7 @@ def resolve_launcher(
 ) -> "str | None":
     """The launcher executable the agent for *script* should start through, or None.
 
-    None, the direct form, when this tool's monorepo root holds no launcher client (see
+    None, the direct form, when this tool's enclosing-repository root holds no launcher client (see
     :func:`load_launcher_client`), off macOS, or
     when the launcher's CLI is not there. Refused, with the reinstall line, when the launcher
     is present but ``locate`` does not answer healthy (a re-run line instead when the
@@ -122,7 +122,7 @@ def launcher_program(
 ) -> "list[str]":
     """The launcher form of the agent's ProgramArguments, built by the client itself.
 
-    The client is loaded from this tool's monorepo root, the one install located the
+    The client is loaded from this tool's enclosing-repository root, the one install located the
     launcher through; ValueError when it holds none.
     """
     client = load_launcher_client()

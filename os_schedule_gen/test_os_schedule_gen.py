@@ -46,6 +46,7 @@ sys.path.insert(0, str(_SUITE_DIR))
 _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_builder_keywords.py": 18,
     "test_cli.py": 26,
+    "test_cli_extended.py": 16,
     "test_daily_forms.py": 9,
     "test_hostile_args.py": 10,
     "test_hostile_values.py": 11,

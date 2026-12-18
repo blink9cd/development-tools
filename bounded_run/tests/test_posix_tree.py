@@ -366,6 +366,10 @@ class TakeSnapshotTests(unittest.TestCase):
         argv = (sys.executable, "-c", "import time; time.sleep(60)")
         self.assertIsNone(boundedrun_posix_tree.take_snapshot(0.5, argv))
 
+    def test_ps_argv_pins_absolute_path_on_darwin(self) -> None:
+        expected = "/bin/ps" if sys.platform == "darwin" else "ps"
+        self.assertEqual(boundedrun_posix_tree._PS_ARGV[0], expected)
+
     def test_a_command_the_kill_cannot_end_yet_is_abandoned_not_awaited(self) -> None:
         # The regression: under heavy load macOS `ps` sat in an uninterruptible kernel wait
         # for minutes, where SIGKILL cannot end it, and the snapshot's post-kill reap waited

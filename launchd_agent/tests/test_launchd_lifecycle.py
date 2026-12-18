@@ -2,7 +2,7 @@
 
 Every launchctl call is answered by the scripted fake, so a test pins the order of the calls
 and that nothing else ran; temporary folders stand in for ``~/Library/LaunchAgents``. The one
-live test runs only under the owner's ``LAUNCHD_AGENT_LIVE=1`` opt-in.
+live test runs only under the caller's ``LAUNCHD_AGENT_LIVE=1`` opt-in.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from _launchd_fixtures import (
 )
 
 
-#: The owner's opt-in for the one test that mutates the real launchd.
+#: Opt-in flag for the one test that mutates the real launchd.
 _LIVE = os.environ.get("LAUNCHD_AGENT_LIVE") == "1"
 
 
@@ -310,7 +310,7 @@ class RunSeamTest(unittest.TestCase):
     _LIVE and sys.platform == "darwin",
     "set LAUNCHD_AGENT_LIVE=1 on macOS: it installs a real LaunchAgent",
 )
-class LiveLaunchdTest(unittest.TestCase):  # pragma: no cover - the owner's opt-in only
+class LiveLaunchdTest(unittest.TestCase):  # pragma: no cover - explicit opt-in only
     """Install, switch off and on, and uninstall a real agent in this account's GUI domain."""
 
     def test_install_then_uninstall_reads_back(self) -> None:

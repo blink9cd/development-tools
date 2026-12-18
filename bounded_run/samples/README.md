@@ -16,7 +16,8 @@ tests set them through the `live_pid_guard` helper. The runs below set neither, 
 nothing. The pid files travel in the environment rather than as arguments because a tool under
 test may launch this fixture as its own subprocess and append flags of its own.
 
-Every command below is run from the folder that holds `bounded_run/`.
+Every command below is run from the folder that holds `bounded_run/`, with the root `.venv`
+active so `python` is on `PATH` (or substitute `python3.12`).
 
 ## The fixed path: returns just after its bound
 

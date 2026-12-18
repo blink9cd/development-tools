@@ -76,7 +76,11 @@ class BuildRequest:
 
 @dataclass(frozen=True)
 class BuildResult:
-    """What a build produced and what went wrong along the way."""
+    """What a build produced and what went wrong along the way.
+
+    *vanished* lists the archive's sources that disappeared while it was written: recorded,
+    never a failure (backup_zip).
+    """
 
     bundles: tuple[BundleEntry, ...]
     archive_members: tuple[FileEntry, ...]
@@ -84,6 +88,7 @@ class BuildResult:
     failed: tuple[FailedItem, ...]
     skipped_symlinks: tuple[str, ...]
     unclassified_ignored: tuple[str, ...]
+    vanished: tuple[str, ...] = ()
 
 
 def snapshot_memory(request: BuildRequest, *, run: RunCmd) -> "FailedItem | None":
@@ -180,6 +185,7 @@ def build_snapshot(request: BuildRequest, *, run: RunCmd) -> BuildResult:
         failed=tuple(failed),
         skipped_symlinks=zipped.skipped_symlinks,
         unclassified_ignored=drift,
+        vanished=zipped.vanished,
     )
 
 

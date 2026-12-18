@@ -1,7 +1,8 @@
 """One backup run: lock -> validate -> snapshot memory -> build -> verify -> promote -> prune -> record.
 
 A validation failure exits 2 without touching the destination; a snapshot promoted but
-incomplete exits 1; only a verified, complete snapshot exits 0. Every non-dry run that takes
+incomplete exits 1; only a verified, complete snapshot exits 0. A source that vanished while
+the run read it (backup_zip) is listed in the record and the printed line, and is no failure. Every non-dry run that takes
 the lock records its outcome under the destination's state directory, validation failures
 and ``--if-due`` skips included, so status can tell "never ran" from "fails every day". The
 record is written first, then any non-zero exit is posted, then the outcome is printed. A run
@@ -81,6 +82,7 @@ from backup_promote import (
 from backup_roots import Roots
 from backup_seal import manifest_bytes, verify_in_scratch, write_snapshot_records
 from backup_staging import StagingError, fresh_staging
+from backup_status import listed_names
 
 # run_lock, the shared kernel-released run lock, at one fixed place: its folder directly
 # under the repository root, as backup_proc.py places bounded_run.
@@ -141,6 +143,7 @@ class _Outcome:
     code: int
     snapshot: "str | None" = None
     failed: tuple[FailedItem, ...] = ()
+    vanished: tuple[str, ...] = ()
     #: A defect's traceback, printed after the outcome is recorded and posted; "" for none.
     trace: str = ""
 
@@ -201,8 +204,13 @@ def lock_path(base: Path) -> Path:
     return Path(os.path.realpath(base)) / LOCK_NAME
 
 
-def summarize_run(name: str, failed: Sequence[FailedItem], pruned: PruneResult) -> str:
-    """One line describing a promoted snapshot's run.
+def summarize_run(
+    name: str,
+    failed: Sequence[FailedItem],
+    pruned: PruneResult,
+    vanished: Sequence[str] = (),
+) -> str:
+    """One line describing a promoted snapshot's run, its vanished sources included.
 
     Deferred prunes are always listed: a folder that defers on every run is space that is
     never reclaimed, and this line is where that shows.
@@ -211,6 +219,8 @@ def summarize_run(name: str, failed: Sequence[FailedItem], pruned: PruneResult) 
     if failed:
         reasons = "; ".join(f"{item.item}: {item.reason}" for item in failed)
         parts.append(f"{len(failed)} failed item(s): {reasons}")
+    if vanished:
+        parts.append(f"{len(vanished)} vanished item(s): {listed_names(vanished)}")
     if pruned.deleted:
         parts.append(f"pruned {len(pruned.deleted)}")
     if pruned.deferred:
@@ -328,8 +338,10 @@ def _promote_and_prune(
     save_ledger(state, pruned.ledger)
     outcome = OUTCOME_COMPLETE if manifest.complete else OUTCOME_INCOMPLETE
     code = EXIT_OK if manifest.complete else EXIT_ATTENTION
-    detail = summarize_run(name, manifest.failed, pruned)
-    return _Outcome(outcome, detail, code, name, manifest.failed)
+    detail = summarize_run(name, manifest.failed, pruned, manifest.vanished)
+    return _Outcome(
+        outcome, detail, code, name, manifest.failed, vanished=manifest.vanished
+    )
 
 
 def _save_problem(state: Path, ledger: Ledger) -> "str | None":
@@ -435,7 +447,12 @@ def _record_problem(state: Path, deps: RunDeps, result: _Outcome) -> "str | None
     """Write *result* as the last run, atomically; why that failed, or None."""
     finished = deps.now().astimezone().isoformat(timespec="seconds")
     record = RunRecord(
-        finished, result.outcome, result.detail, result.snapshot, result.failed
+        finished,
+        result.outcome,
+        result.detail,
+        result.snapshot,
+        result.failed,
+        result.vanished,
     )
     try:
         write_last_run(state, record)
