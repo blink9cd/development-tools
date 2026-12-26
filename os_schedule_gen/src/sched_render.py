@@ -3,7 +3,7 @@
 Private to os_schedule_gen: called by ``sched_cli`` to render each requested
 scheduler target into ``(filename, bytes)`` pairs or print them to stdout.
 
-Entry point assumptions: stays at the Python 3.9 floor like the rest of the package.
+Entry point assumptions: called by ``sched_cli`` after input validation.
 """
 
 from __future__ import annotations

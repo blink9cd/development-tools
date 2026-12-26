@@ -183,11 +183,11 @@ class MalformedTableAndOptionalReadTest(unittest.TestCase):
         with self.assertRaises(pc.ConfigError) as caught:
             pc.read_tool_table(
                 Path("/proj"),
-                table="cli_doc_consistency",
+                table="sample_tool",
                 is_file=lambda p: p == base / "pyproject.toml",
-                read_text=lambda _p: '[tool]\ncli_doc_consistency = "oops"\n',
+                read_text=lambda _p: '[tool]\nsample_tool = "oops"\n',
             )
-        self.assertIn("[tool.cli_doc_consistency]", str(caught.exception))
+        self.assertIn("[tool.sample_tool]", str(caught.exception))
 
     def test_read_path_lists_if_present_handles_missing_empty_and_populated(
         self,

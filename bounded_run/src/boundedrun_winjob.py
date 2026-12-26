@@ -6,10 +6,9 @@ module on ``sys.path``.
 
 Why this sits apart
 -------------------
-``bounded_run.py`` and ``boundedrun_memory.py`` both sit near the 500-line file-length cap.
-Keeping the kernel32 job adapter, pre-resume IOCP wiring, and IOCP memory-limit watcher here
-keeps every module to a reviewable length while letting every part run cross-platform against
-marshaled C function pointers or fake job APIs.
+Isolating the kernel32 job adapter, pre-resume IOCP wiring, and IOCP memory-limit watcher here
+lets every part run cross-platform against marshaled C function pointers or fake job APIs without
+mixing Win32 job mechanics into the cross-platform entry points.
 
 How Windows memory bounds work
 ------------------------------

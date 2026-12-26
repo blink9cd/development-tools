@@ -24,7 +24,7 @@ from pathlib import Path
 # under the repository root, as backup_proc.py places bounded_run.
 sys.path.append(str(Path(__file__).resolve().parents[2] / "atomic_write"))
 
-import atomic_write  # noqa: E402 - import follows the sys.path bootstrap above
+import atomic_write as atomic_write  # noqa: E402 - import follows the sys.path bootstrap above
 from backup_json import is_safe_relative_name  # noqa: E402 - same bootstrap
 
 #: Chunk size for streaming a file into a digest without loading it whole.
@@ -174,34 +174,52 @@ def call_or_late(call: Callable[[], _T], timeout: float) -> "_T | None":
     return result[0] if result else None
 
 
+def _open_regular_win32(root: Path, rel: str) -> "tuple[int, os.stat_result]":
+    """Open regular file *rel* beneath *root* on Windows without following links or junctions."""
+    if not is_safe_relative_name(rel) or "\\" in rel or ":" in rel:
+        raise OSError(errno.EINVAL, f"not a safe name beneath the root: {rel!r}")
+    checked: "os.stat_result | None" = None
+    current = root
+    for part in rel.split("/"):
+        current = current / part
+        checked = current.lstat()
+        if atomic_write.is_link_like(
+            checked.st_mode, getattr(checked, "st_file_attributes", 0)
+        ):
+            raise OSError(errno.ELOOP, f"link or reparse point beneath root: {rel}")
+    assert checked is not None  # is_safe_relative_name rejects empty names
+    if not stat.S_ISREG(checked.st_mode):
+        raise OSError(errno.EINVAL, f"not a regular file: {rel}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(current, flags)
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {rel}")
+        if not (checked.st_ino and status.st_ino):
+            raise OSError(
+                errno.ELOOP, f"cannot verify file identity on this volume: {rel}"
+            )
+        if (status.st_dev, status.st_ino) != (checked.st_dev, checked.st_ino):
+            raise OSError(errno.ELOOP, f"replaced between check and open: {rel}")
+    except OSError:
+        os.close(fd)
+        raise
+    return fd, status
+
+
 # O_NOFOLLOW, O_NONBLOCK, dir_fd, and set_blocking are POSIX-only. The split is an ``if``,
 # not a module-level ``assert``: a type check is also run for win32, and such an assert
 # makes that pass skip everything below it. On win32, ``_open_regular`` rejects backslashes,
-# colons, and symlinks component by component via ``is_symlink()`` and opens with ``O_BINARY``;
-# on POSIX, it opens relative to a root descriptor with ``O_NOFOLLOW_ANY`` / ``O_NOFOLLOW``.
+# colons, symlinks, and NTFS reparse points component by component via ``lstat`` and verifies
+# ``fstat``; on POSIX, it opens relative to a root descriptor with ``O_NOFOLLOW_ANY`` / ``O_NOFOLLOW``.
 if sys.platform == "win32":
 
     def _open_regular(
         root: Path, rel: str
     ) -> "tuple[int, os.stat_result]":  # pragma: only-on win32
-        """Open regular file *rel* beneath *root* on Windows without following symlinks."""
-        if not is_safe_relative_name(rel) or "\\" in rel or ":" in rel:
-            raise OSError(errno.EINVAL, f"not a safe name beneath the root: {rel!r}")
-        current = root
-        for part in rel.split("/"):
-            current = current / part
-            if current.is_symlink():
-                raise OSError(errno.ELOOP, f"symlink beneath root: {rel}")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
-        fd = os.open(current, flags)
-        try:
-            status = os.fstat(fd)
-            if not stat.S_ISREG(status.st_mode):
-                raise OSError(errno.EINVAL, f"not a regular file: {rel}")
-        except OSError:
-            os.close(fd)
-            raise
-        return fd, status
+        """Open regular file *rel* beneath *root* on Windows without following links or junctions."""
+        return _open_regular_win32(root, rel)
 
 else:  # pragma: only-on posix
     #: O_NOFOLLOW_ANY refuses a symlink in any component of the path it is given, not only

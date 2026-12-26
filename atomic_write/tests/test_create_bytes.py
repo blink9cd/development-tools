@@ -82,7 +82,7 @@ class CreateBytesTest(Scratch):
 
     @unittest.skipIf(os.name == "nt", "POSIX mode bits are not meaningful on NTFS")
     def test_preserve_mode_follows_the_umask_on_create(self) -> None:
-        # H23: create_bytes supports PRESERVE so guarded_write can create exclusively
+        # create_bytes supports PRESERVE so callers can create exclusively
         # with the caller's umask-filtered default mode.
         for mask in (0o002, 0o077):
             with self.subTest(umask=oct(mask)):

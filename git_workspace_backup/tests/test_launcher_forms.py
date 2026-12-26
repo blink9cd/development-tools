@@ -136,6 +136,28 @@ class RenderTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn(f"launcher path {fragment}", err.getvalue())
 
+    def test_install_with_launcher_keeps_exact_python_and_script_paths(self) -> None:
+        spec = fixture_spec(lf.FIXTURE_LAUNCHER)
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                launchd_agent,
+                "stable_path",
+                side_effect=AssertionError("must not rewrite launcher paths"),
+            ),
+            mock.patch.object(bl, "render_plist", return_value=b"<plist/>") as render,
+        ):
+            code = bl.install(
+                spec,
+                FakeLaunchctl(self).ctl(),
+                dry_run=True,
+                out=out,
+                err=err,
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        render.assert_called_once_with(spec)
+
 
 class ReadBackTests(unittest.TestCase):
     PYTHON = "/opt/fixture-venv/bin/python"

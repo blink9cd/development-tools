@@ -427,7 +427,7 @@ snapshot's manifest, and iCloud's upload state for that snapshot's files. A stat
 or a value it does not recognize, is a problem, never health. Its thresholds are `STALE_AFTER`,
 `UPLOAD_GRACE` and `MAX_SNAPSHOTS_PER_KEEP` in `src/backup_status.py`. It exits 1, listing every
 problem, then any late reads under `Ran out of time:` and any notes under `Notes:`, when one of
-these holds. The headings are what tells `agent_status` that the lines under them are no problem.
+these holds. The headings separate those trailing sections from the problems above them.
 
 - the last run failed or was incomplete, and the line names when it finished, so the next run to
   fail the same way reads as another failure; or it was skipped while the newest snapshot the
@@ -465,7 +465,7 @@ these holds. The headings are what tells `agent_status` that the lines under the
   this machine would only turn such folders into another machine's, which no machine prunes.
   Only if a second machine uses the same label, edit the identity file on one of them.
 
-**Status ends by itself.** Whoever runs it waits only so long (Watchpost, 90 seconds), and a
+**Status ends by itself.** Whoever runs it waits only so long (typically 90 seconds), and a
 status killed from outside prints nothing, not even a failed run it had already read. So its four
 waits, git, launchd, the manifest, and the upload state, share one budget of 70 seconds
 (`STATUS_SHARES_S` in `src/backup_status_time.py`). Each may use its own share and whatever the

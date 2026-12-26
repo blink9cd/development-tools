@@ -401,7 +401,7 @@ class TestFoldSelected(unittest.TestCase):
         self.assertIn(repr(self.suite_dir), str(raised.exception))
 
     def test_symlinked_suite_file_is_refused(self) -> None:
-        """M51: a symlinked test_*.py file is refused rather than imported."""
+        """A symlinked test_*.py file is refused rather than imported."""
         if sys.platform == "win32":  # pragma: only-on win32
             self.skipTest("POSIX symlink test")
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,7 +481,7 @@ class TestPackageSubdirs(unittest.TestCase):
             self.assertEqual(suite_select.package_subdirs(root), [])
 
     def test_symlinked_subdir_or_init_does_not_count(self) -> None:
-        """M51: symlinked subdirectories and symlinked ``__init__.py`` are ignored."""
+        """Symlinked subdirectories and symlinked ``__init__.py`` are ignored."""
         if sys.platform == "win32":  # pragma: only-on win32
             self.skipTest("POSIX symlink test")
         with tempfile.TemporaryDirectory() as tmp:

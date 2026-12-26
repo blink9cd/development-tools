@@ -63,7 +63,7 @@ both `acquire` and `is_held`:
   private lock inside the user's profile, which Windows closes to other ordinary accounts. The
   file and each parent this call makes take the permissions of the folder above, and
   deliberately not the closed list Python writes for `0o700`: made by an elevated run, that
-  would shut the same user's ordinary runs out. Whose a file is comes from its owner as Windows
+  would shut the same user's ordinary runs out. Whose a file is comes from its account SID as Windows
   records it. The Administrators group counts as this user, because it owns the lock
   that this user's own elevated run made, and anyone in it can open any file regardless.
 

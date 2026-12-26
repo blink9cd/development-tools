@@ -8,6 +8,7 @@ builders that render each artifact stay in the parent.
 from __future__ import annotations
 
 import contextlib
+import ntpath
 import os
 import shlex
 import shutil
@@ -236,3 +237,33 @@ def rollback_created_files(
         finally:
             if dir_fd is not None:  # pragma: no branch - POSIX always opens an int fd
                 os.close(dir_fd)
+
+
+#: Pinned system paths for ``systemctl`` and default Windows root for ``schtasks.exe``.
+_SYSTEMCTL_PATHS = ("/usr/bin/systemctl", "/bin/systemctl")
+_DEFAULT_SYSTEM_ROOT = r"C:\Windows"
+
+
+def resolve_systemctl(is_file: Callable[[str], bool] = os.path.isfile) -> str:
+    """Resolve ``systemctl`` to a pinned system path or raise ValueError."""
+    for candidate in _SYSTEMCTL_PATHS:
+        if is_file(candidate):
+            return candidate
+    raise ValueError("systemctl was not found at /usr/bin/systemctl or /bin/systemctl")
+
+
+def resolve_schtasks(environ: Mapping[str, str]) -> str:
+    r"""Resolve ``schtasks.exe`` under ``%SystemRoot%\System32``."""
+    raw = environ.get("SystemRoot") or environ.get("SYSTEMROOT") or _DEFAULT_SYSTEM_ROOT
+    drive, tail = ntpath.splitdrive(raw)
+    valid_drive = (
+        len(drive) == 2
+        and drive[0].isascii()
+        and drive[0].isalpha()
+        and drive[1] == ":"
+    )
+    has_control = any(ord(char) < 0x20 or ord(char) == 0x7F for char in raw)
+    parts = tail.replace("/", "\\").split("\\")
+    if not valid_drive or tail[:1] not in ("\\", "/") or has_control or ".." in parts:
+        raise ValueError(f"SystemRoot must be a local drive Windows path: {raw!r}")
+    return ntpath.join(raw, "System32", "schtasks.exe")

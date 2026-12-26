@@ -448,7 +448,7 @@ _MIN_GROUPED_TESTS_BY_FILE = {
     "test_memory_watchdog.py": 15,
     "test_nested_tree_kill.py": 1,
     "test_output_limit.py": 16,
-    "test_phase3_hardening.py": 10,
+    "test_hardening.py": 10,
     "test_posix_tree.py": 29,
     "test_root_unreadable.py": 10,
     "test_spawn_flags.py": 8,

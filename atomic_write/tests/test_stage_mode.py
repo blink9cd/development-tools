@@ -83,7 +83,7 @@ class CreationModeTest(Scratch):
 
     @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
     def test_preserve_does_not_copy_mode_from_a_symlink_target(self) -> None:
-        # H23: _existing_mode must use lstat and return None for symlinks/non-regular
+        # _existing_mode must use lstat and return None for symlinks/non-regular
         # files rather than copying the symlink target's permission bits.
         real = self.folder / "secret.sh"
         real.write_bytes(b"secret\n")
@@ -133,7 +133,7 @@ class CreationModeTest(Scratch):
             self.assertEqual(self.leftovers(), [])
 
     def test_staging_name_caps_long_ascii_and_utf8_target_names(self) -> None:
-        # L22: long target names must be bounded so affixes never exceed 255 bytes.
+        # Long target names must be bounded so affixes never exceed 255 bytes.
         long_ascii = "a" * 250
         long_utf8 = "\u00e9" * 150
         for target_name in (long_ascii, long_utf8):

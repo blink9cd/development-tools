@@ -88,9 +88,9 @@ def _primary_of_linked(entry: Path) -> "Path | None":
             return None
         admin = entry.parent / text.removeprefix(_GITDIR)
         shared = (admin / _COMMON_DIR).read_text(encoding="utf-8").strip()
+        common = (admin / shared).resolve()
     except (OSError, ValueError):  # ValueError: text that is not UTF-8
         return None
-    common = (admin / shared).resolve()
     return common.parent if common.name == _GIT_ENTRY else None
 
 

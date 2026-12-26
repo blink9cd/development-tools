@@ -10,11 +10,20 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from unittest import mock
+
 import _cli_case as cc
 
+import atomic_write
+import backup_checkout
 import backup_config as bc
 import backup_drift as bd
-from backup_init import _classify_interactive, escape_glob_pattern, render_config
+from backup_init import (
+    _classify_interactive,
+    _write_config,
+    escape_glob_pattern,
+    render_config,
+)
 
 
 class _FakeTty(io.StringIO):
@@ -236,6 +245,34 @@ class InitModeTests(cc.CliCase):
         self.assertFalse(bd.pattern_matches(extras[0], "app/i/page.ts"))
         self.assertFalse(bd.pattern_matches(extras[1], "weirdXdir/a1b.txt"))
         self.assertFalse(bd.pattern_matches(regenerable[0], "sub/anything"))
+
+    def test_non_bmp_and_del_characters_render_valid_toml(self) -> None:
+        rendered = render_config(
+            destination="/opt/🚀-dest",
+            extras=("dir/🧪.txt", "del\x7f.txt"),
+            regenerable=("cache/🔥",),
+            unclassified=("notes/📝",),
+        )
+        parsed = tomllib.loads(rendered)
+        self.assertEqual(parsed["destination"], "/opt/🚀-dest")
+        self.assertEqual(parsed["extras"], ["dir/🧪.txt", "del\x7f.txt"])
+        self.assertEqual(parsed["regenerable"], ["cache/🔥"])
+        self.assertIn("📝", rendered)
+        self.assertNotIn("\x7f", rendered)
+
+    def test_write_config_uses_atomic_create_and_escapes_control_chars_on_exists(
+        self,
+    ) -> None:
+        evil_target = self.tmp / "bad\x1b[31m.toml"
+        with mock.patch.object(
+            atomic_write, "create_bytes", side_effect=FileExistsError("exists")
+        ) as create:
+            with self.assertRaises(backup_checkout.Refused) as caught:
+                _write_config(evil_target, 'destination = "/opt/d"\n')
+        create.assert_called_once()
+        message = str(caught.exception)
+        self.assertNotIn("\x1b", message)
+        self.assertIn("\\x1b[31m", message)
 
 
 if __name__ == "__main__":

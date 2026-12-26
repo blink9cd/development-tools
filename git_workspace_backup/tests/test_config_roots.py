@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
+from unittest import mock
 
 import _fixtures as fx
 
@@ -214,6 +215,76 @@ class ConfigTests(unittest.TestCase):
                 read_text=fail_read,
             )
 
+    def test_ops_config_takes_precedence_over_pyproject(self) -> None:
+        (self.root / "pyproject.toml").write_text(
+            f"[tool.workspace_backup]\ndestination = '{self.root}/from-pyproject'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ops = self.root / "config" / "ops" / "workspace_backup.toml"
+        ops.parent.mkdir(parents=True)
+        ops.write_text(
+            f"destination = '{self.root}/from-ops'\nkeep = 4\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        config = bc.load_config(self.root, home=HOME)
+        self.assertEqual(config.pyproject, ops)
+        self.assertEqual(config.destination, self.root / "from-ops")
+        self.assertEqual(config.keep, 4)
+
+    def test_standalone_takes_precedence_over_ops_config(self) -> None:
+        ops = self.root / "config" / "ops" / "workspace_backup.toml"
+        ops.parent.mkdir(parents=True)
+        ops.write_text(
+            f"destination = '{self.root}/from-ops'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        standalone = self.root / bc.STANDALONE_CONFIG
+        standalone.write_text(
+            f"destination = '{self.root}/from-standalone'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        config = bc.load_config(self.root, home=HOME)
+        self.assertEqual(config.pyproject, standalone)
+        self.assertEqual(config.destination, self.root / "from-standalone")
+
+    def test_empty_or_malformed_ops_config_is_an_error(self) -> None:
+        ops = self.root / "config" / "ops" / "workspace_backup.toml"
+        ops.parent.mkdir(parents=True)
+        ops.write_text("", encoding="utf-8", newline="\n")
+        with self.assertRaisesRegex(bc.ConfigError, "empty"):
+            bc.load_config(self.root, home=HOME)
+        ops.write_text("destination = [\n", encoding="utf-8", newline="\n")
+        with self.assertRaises(bc.ConfigError):
+            bc.load_config(self.root, home=HOME)
+
+    def test_ops_config_found_from_subdirectory_of_git_repo(self) -> None:
+        (self.root / ".git").mkdir()
+        ops = self.root / "config" / "ops" / "workspace_backup.toml"
+        ops.parent.mkdir(parents=True)
+        ops.write_text(
+            f"destination = '{self.root}/from-sub'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        sub = self.root / "a" / "b"
+        sub.mkdir(parents=True)
+        config = bc.load_config(sub, home=HOME)
+        self.assertEqual(config.pyproject, ops)
+        self.assertEqual(config.destination, self.root / "from-sub")
+
+    def test_unresolvable_start_raises_config_error(self) -> None:
+        with self.assertRaises(bc.ConfigError):
+            bc.load_config(
+                self.root / "bad\x00dir",
+                home=HOME,
+                is_file=lambda _p: False,
+                read_text=lambda _p: "",
+            )
+
     def test_every_shape_violation_is_an_error_naming_its_key(self) -> None:
         # Keyed by the key each message must name. The entries after "parent entry" are
         # refused by the manifest's name predicate, which a normalizing path rule would
@@ -381,3 +452,27 @@ class RepoRootOfTests(unittest.TestCase):
         self.assertNotIn("worktree_sweep", vars(br))
         source = Path(br.__file__).read_text(encoding="utf-8")
         self.assertNotIn("import worktree_sweep", source)
+
+    def test_standalone_deeply_nested_toml_raises_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / bc.STANDALONE_CONFIG).write_text(
+                "a = " + "[" * 2000 + "]" * 2000 + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            with self.assertRaises(bc.ConfigError):
+                bc.load_config(root, home=HOME)
+
+    def test_primary_of_linked_returns_none_when_resolve_raises_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            admin = root / "admin"
+            admin.mkdir()
+            (admin / "commondir").write_text(
+                "../loop\n", encoding="utf-8", newline="\n"
+            )
+            entry = root / ".git"
+            entry.write_text(f"gitdir: {admin}\n", encoding="utf-8", newline="\n")
+            with mock.patch.object(Path, "resolve", side_effect=OSError("loop")):
+                self.assertIsNone(br._primary_of_linked(entry))

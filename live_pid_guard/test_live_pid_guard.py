@@ -126,7 +126,7 @@ class RequireRecordedPidTests(unittest.TestCase):
                     self.assertIn(pid_file.name, str(caught.exception))
 
     def test_non_ascii_digits_and_huge_pids_are_refused(self) -> None:
-        # L24: only bounded ASCII digits are valid pid records.
+        # Only bounded ASCII digits are valid pid records.
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
             for text in ("\u0664\u0662\u0664\u0662", "9" * 20):
@@ -253,7 +253,7 @@ class KillUnlessSeenGoneTests(unittest.TestCase):
                     kill.assert_called_once()
 
     def test_start_time_mismatch_skips_signaling_reused_pid(self) -> None:
-        # L24: optional portable start-time verification prevents killing a reused pid.
+        # Optional portable start-time verification prevents killing a reused pid.
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
             _write_pid(pid_file, "4242")
@@ -332,7 +332,7 @@ class RecordFixturePidsTests(unittest.TestCase):
     def test_probe_exits_polls_child_and_grandchild_under_one_shared_deadline(
         self,
     ) -> None:
-        # L24: two live survivors share one REAP_DEADLINE_SECONDS window instead of 2x.
+        # Two live survivors share one REAP_DEADLINE_SECONDS window instead of 2x.
         with tempfile.TemporaryDirectory() as tmp:
             child = Path(tmp) / "child.pid"
             grandchild = Path(tmp) / "grandchild.pid"

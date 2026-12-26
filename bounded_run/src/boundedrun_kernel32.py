@@ -6,9 +6,8 @@ module on ``sys.path``.
 
 Why these sit apart
 -------------------
-They keep ``bounded_run.py`` and ``boundedrun_winjob.py`` to a reviewable length. These are
-transcriptions of the Win32 headers (structure layouts and the function table) with no behavior
-of their own; the job API and IOCP watcher that call through them live in
+These are pure transcriptions of the Win32 headers (structure layouts and the function table)
+with no behavior of their own; the job API and IOCP watcher that call through them live in
 ``boundedrun_winjob.py``, and ``bounded_run`` re-exports the layout names so its tests read them
 where they always have.
 

@@ -1,6 +1,6 @@
 """How long ``--mode status`` may wait, and for which read.
 
-Whoever runs status kills it past a limit of their own (Watchpost, 90 seconds), and a killed
+Whoever runs status kills it past a limit of their own (typically 90 seconds), and a killed
 status prints nothing, not even the failed run it had already read from a file. The bounds a
 run needs are far longer, 900 s for one git command. So status's reads share one budget:
 :data:`STATUS_SHARES_S` splits it among them in the order they are taken, and each may use

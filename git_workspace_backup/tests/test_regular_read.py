@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -24,6 +25,7 @@ from unittest import mock
 
 import _fixtures as fx  # noqa: F401 - installs the src/ bootstrap
 
+import atomic_write
 import backup_fs as bfs
 import backup_zip as bz
 
@@ -71,6 +73,80 @@ class RegularReadTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     bz.read_regular_file(self.root, rel)
                 self.assertIsNone(bz.read_member(self.root, rel, _BOUND_S))
+
+    def test_win32_open_regular_rejects_reparse_point_and_fstat_mismatch(self) -> None:
+        sub = self.root / "sub"
+        sub.mkdir()
+        target = sub / "data.txt"
+        target.write_bytes(b"payload")
+
+        # Valid regular file succeeds and returns a readable descriptor.
+        fd, status = bfs._open_regular_win32(self.root, "sub/data.txt")
+        with os.fdopen(fd, "rb") as handle:
+            self.assertEqual(handle.read(), b"payload")
+        self.assertTrue(stat.S_ISREG(status.st_mode))
+
+        # Unsafe names (backslash, colon, parent traversal) are refused before lstat.
+        for bad in ("sub\\data.txt", "C:data.txt", "../outside.txt"):
+            with self.subTest(bad=bad), self.assertRaises(OSError) as caught:
+                bfs._open_regular_win32(self.root, bad)
+            self.assertEqual(caught.exception.errno, errno.EINVAL)
+
+        # Directory component carrying FILE_ATTRIBUTE_REPARSE_POINT (NTFS junction) is refused.
+        real_lstat = Path.lstat
+
+        def junction_lstat(path: Path) -> object:
+            info = real_lstat(path)
+            if path == sub:
+                return mock.Mock(
+                    st_mode=info.st_mode,
+                    st_dev=info.st_dev,
+                    st_ino=info.st_ino,
+                    st_file_attributes=atomic_write.REPARSE_POINT,
+                )
+            return info
+
+        with (
+            mock.patch.object(Path, "lstat", autospec=True, side_effect=junction_lstat),
+            self.assertRaises(OSError) as caught,
+        ):
+            bfs._open_regular_win32(self.root, "sub/data.txt")
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+        # Non-regular final target (a directory) is refused before open.
+        with self.assertRaises(OSError) as caught:
+            bfs._open_regular_win32(self.root, "sub")
+        self.assertEqual(caught.exception.errno, errno.EINVAL)
+
+        # Swapped file, zero st_ino, and non-regular fstat all fail closed and close fd.
+        real_fstat = os.fstat
+        real_close = os.close
+        other_stat = (self.root / "inside.txt").lstat()
+        dir_stat = real_lstat(sub)
+        zero_ino_stat = mock.Mock(
+            st_mode=other_stat.st_mode, st_dev=other_stat.st_dev, st_ino=0
+        )
+        for label, fake_stat, expected_errno in (
+            ("inode-mismatch", other_stat, errno.ELOOP),
+            ("zero-inode", zero_ino_stat, errno.ELOOP),
+            ("non-regular-fstat", dir_stat, errno.EINVAL),
+        ):
+            closed_fds: list[int] = []
+
+            def spy_close(fd: int, bucket: list[int] = closed_fds) -> None:
+                bucket.append(fd)
+                real_close(fd)
+
+            with (
+                self.subTest(case=label),
+                mock.patch.object(os, "fstat", return_value=fake_stat),
+                mock.patch.object(os, "close", side_effect=spy_close),
+                self.assertRaises(OSError) as caught,
+            ):
+                bfs._open_regular_win32(self.root, "sub/data.txt")
+            self.assertEqual(caught.exception.errno, expected_errno)
+            self.assertEqual(len(closed_fds), 1)
+        self.assertIs(os.fstat, real_fstat)
 
 
 class SpoolAndZip64Tests(unittest.TestCase):

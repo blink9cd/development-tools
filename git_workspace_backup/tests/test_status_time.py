@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""``--mode status`` ends by itself, inside the time Watchpost gives it, whatever hangs.
+"""``--mode status`` ends by itself, inside the time a caller gives it, whatever hangs.
 
 A fake clock moves by the limit each hung call was given, so the sum a real hang would take
 is measured without waiting for it. A failed run already on file is named every time, since a
@@ -31,8 +31,8 @@ import git_workspace_backup as wb
 from backup_ledger import read_last_run, write_last_run
 from backup_model import OUTCOME_FAILED, RunRecord
 
-#: What Watchpost gives one check (``CHECK_TIMEOUT`` in its ``wp_collect.py``).
-WATCHPOST_LIMIT_S = 90.0
+#: Typical outer timeout a caller gives one status check.
+CALLER_LIMIT_S = 90.0
 #: What status promises itself, which leaves the rest for starting up and for a kill.
 BUDGET_S = 70.0
 MANIFEST = "manifest"
@@ -150,12 +150,12 @@ class BudgetTests(TimedCase):
         self.assertTrue(all(limit >= 10.0 for _, limit in self.waits), self.waits)
         self.assertLessEqual(took, BUDGET_S)
 
-    def test_a_kill_that_drags_on_still_ends_inside_watchposts_limit(self) -> None:
+    def test_a_kill_that_drags_on_still_ends_inside_callers_limit(self) -> None:
         self.fail_the_last_run()
         self.overrun = 5.0
         code, took = self.status(*READS)
         self.assert_failure_named(code)
-        self.assertLess(took, WATCHPOST_LIMIT_S)
+        self.assertLess(took, CALLER_LIMIT_S)
 
     def test_reads_the_time_never_reached_say_they_were_not_checked(self) -> None:
         self.overrun = BUDGET_S

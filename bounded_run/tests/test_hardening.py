@@ -1,4 +1,4 @@
-"""Phase 3 hardening regressions for bounded_run.
+"""Hardening regressions for bounded_run.
 
 Covers stream_bounded resolve_argv, closing pipes and reaping on containment
 OSError, pinned ps/taskkill paths, strict newline/ASCII ps parsing,
@@ -151,7 +151,7 @@ class ContainmentCleanupTests(unittest.TestCase):
 
 
 class PosixAndWin32PinningTests(unittest.TestCase):
-    """L25: pin absolute ps/taskkill paths and parse ps strictly on LF + ASCII digits."""
+    """Pin absolute ps/taskkill paths and parse ps strictly on LF + ASCII digits."""
 
     def test_resolve_ps_bin_prefers_absolute_paths_and_falls_back(self) -> None:
         with mock.patch("os.path.isfile", side_effect=lambda p: p == "/bin/ps"):
@@ -187,7 +187,7 @@ class PosixAndWin32PinningTests(unittest.TestCase):
 
 
 class WatchdogClockStreamAndSampleTests(unittest.TestCase):
-    """L25: breach before check_root, NaN clock guard, _tail lock, and alloc_child formatter."""
+    """Breach before check_root, NaN clock guard, _tail lock, and alloc_child formatter."""
 
     def test_watchdog_kills_breach_before_check_root_can_fail(self) -> None:
         class _BreachingReader:

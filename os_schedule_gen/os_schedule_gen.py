@@ -103,8 +103,6 @@ from sched_task_xml import (  # noqa: F401 - re-exported
     render_task_xml,
     trigger_for_schedule,
 )
-
-# Each format's escape, and the one systemd value no escape can save, live there too.
 from sched_escape import (  # noqa: F401 - re-exported
     ASSOCIATED_KEY,
     NO_APPS,
@@ -271,13 +269,9 @@ def build_systemd_units(
     *environment* adds extra ``Environment=`` lines beside ``PATH``.
     """
     refuse_command_breaks(
-        python,
-        script,
-        args,
-        path_value=path_value,
-        description=description,
-        working_directory=working_directory,
-    )
+        python, script, args, path_value=path_value,
+        description=description, working_directory=working_directory,
+    )  # fmt: skip
     refuse_bad_name(unit_basename, what="unit_basename")
     if type(time_limit_seconds) is not int or time_limit_seconds < 1:
         raise ValueError(
@@ -364,12 +358,12 @@ def build_launchd_plist(
     *apps* names its app (none: no key). A bad *label*, or PATH in *environment*, raises ValueError.
     """
     refuse_bad_name(label, what="label")
-    validate_launchd_inputs(python, script, args, working_directory, log_paths)
-    if working_directory is None and script is not None:
-        working_directory = str(PurePosixPath(script).parent)
     if log_paths is None and state_dir is not None:
         logs_posix = logs_dir(state_dir).as_posix()
         log_paths = (f"{logs_posix}/launchd.out.log", f"{logs_posix}/launchd.err.log")
+    validate_launchd_inputs(python, script, args, working_directory, log_paths)
+    if working_directory is None and script is not None:
+        working_directory = str(PurePosixPath(script).parent)
     plist: "dict[str, object]" = {
         "Label": label,
         "ProgramArguments": [python, *([] if script is None else [script]), *args],

@@ -182,7 +182,8 @@ _UNSAFE_ESCAPES = {code: _format_escape(code) for code in _UNSAFE_CODES}
 def spell_unsafe(text: str) -> str:
     r"""Return *text* with each character a terminal would act on spelled as its escape.
 
-    C0, DEL, C1, and soft hyphen (U+00AD) print as ``\xNN``; BMP direction marks,
+    ASCII controls (U+0000-U+001F), DEL, Latin-1 controls (U+0080-U+009F), and soft
+    hyphen (U+00AD) print as ``\xNN``; BMP direction marks,
     embeddings, overrides, isolates, line and paragraph separators, and invisible
     format characters (U+200B, U+2060-U+2064, U+206A-U+206F, U+FEFF) as ``\uXXXX``;
     and supplementary tag characters (U+E0000-U+E007F) as ``\UXXXXXXXX``. Every other

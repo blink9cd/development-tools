@@ -2,18 +2,28 @@
 
 Notable changes to this project, newest first.
 
+## 0.6.1 - 2026-12-26
+
+### Fixed
+
+- `git_workspace_backup`: rendered non-BMP Unicode and `DEL` characters as valid TOML 1.0 in
+  `--mode init`, replaced the config-creation check-then-write with atomic `create_bytes`
+  and escaped paths in refusal messages, rejected NTFS reparse points and `fstat` mismatches
+  when opening regular files on Windows, caught `RecursionError` on deeply nested standalone
+  configs, and guarded linked-worktree `commondir` resolution against `OSError`.
+- Removed references to unshipped internal tools from `git_workspace_backup` docs, comments,
+  and tests, and added standalone coverage for launcher-mode `install`.
+
 ## 0.6.0 - 2026-12-26
 
 ### Added
 
 - `run_lock`: private lock folders on Windows with inherited ACLs.
-- `agent_status`: per-row failure attribution so a slow or failed check does not hide others.
 
 ### Changed
 
 - `git_workspace_backup`: escaped external paths and globs, streamed `extras.zip` with
   ZIP64 support, and hardened Windows path and spool handling.
-- `worktree_sweep`: handled worktrees removed mid-sweep without aborting the run.
 
 ## 0.5.0 - 2026-12-17
 

@@ -1,4 +1,4 @@
-"""Grouped suite: what ``private=True`` refuses on Windows, by real links and a real owner.
+"""Grouped suite: what ``private=True`` refuses on Windows, by real links and another account.
 
 A junction stands in for the symlink wherever either would do, because any account may make
 one. The file another account owns is one Windows ships; it is only ever probed, and the
@@ -28,7 +28,7 @@ from _run_lock_cases import TempDirCase  # noqa: E402 - beside this module
 if sys.platform == "win32":  # pragma: only-on win32
     import _winapi
 
-    #: The right to read a file's attributes and nothing else, its owner included.
+    #: The right to read a file's attributes and nothing else, its account SID included.
     _FILE_READ_ATTRIBUTES = 0x80
 
     class LinkTests(TempDirCase):

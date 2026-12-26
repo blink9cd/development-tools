@@ -69,15 +69,15 @@ beside its own. It holds no state.
 from __future__ import annotations
 
 import os
-import stat
 import sys
-import tomllib
 from collections.abc import Callable, Container, Iterable, Sequence
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 
 # nested_checkout owns the authoritative ".git" checkout-root test so upward walks
 # stop at the enclosing repository root instead of adopting parent configs.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nested_checkout"))
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE.parent / "nested_checkout"))
+sys.path.insert(0, str(_HERE / "src"))
 
 import nested_checkout  # noqa: E402 - import follows the sys.path bootstrap above
 
@@ -95,6 +95,7 @@ _UNRESOLVABLE = (ValueError, OSError, RuntimeError)
 # reach the malformed/unreadable branches without writing a real file: inject the
 # seam, never let a black-box test touch the host.
 IsFileFn = Callable[[Path], bool]  # is this path an existing regular file?
+IsDirFn = Callable[[Path], bool]  # is this path an existing directory?
 ReadTextFn = Callable[[Path], str]  # read a file's text, or raise
 # Does a configured path still resolve? The caller decides what that means (is_dir
 # for a list of folders, exists for a mixed list), because only it knows what kind
@@ -136,106 +137,6 @@ class ConfigError(Exception):
     """
 
 
-def _require_string_list(
-    raw: object, *, key: str, pyproject: Path, table: str
-) -> list[str]:
-    """Return *raw* as a list of strings, or raise :class:`ConfigError`."""
-    if not isinstance(raw, list) or any(not isinstance(entry, str) for entry in raw):
-        raise ConfigError(
-            f"[tool.{table}] {key} in {pyproject} must be a list of strings"
-        )
-    return raw
-
-
-def _tool_table_optional(
-    data: object, table: str, *, pyproject: Path = Path(_PYPROJECT_NAME)
-) -> dict[str, object] | None:
-    """The ``[tool.<table>]`` sub-table of *data*, ``None`` when absent, or ConfigError."""
-    if not isinstance(data, dict) or _TOOL_KEY not in data:
-        return None
-    tool = data[_TOOL_KEY]
-    if not isinstance(tool, dict):
-        raise ConfigError(f"[{_TOOL_KEY}] in {pyproject} must be a table")
-    if table not in tool:
-        return None
-    found = tool[table]
-    if not isinstance(found, dict):
-        raise ConfigError(f"[{_TOOL_KEY}.{table}] in {pyproject} must be a table")
-    return found
-
-
-def _tool_table(
-    data: object, table: str, *, pyproject: Path = Path(_PYPROJECT_NAME)
-) -> dict[str, object]:
-    """The ``[tool.<table>]`` sub-table of parsed *data*, or ``{}`` when absent."""
-    found = _tool_table_optional(data, table, pyproject=pyproject)
-    return {} if found is None else found
-
-
-def _resolve_safe(path: Path) -> Path:
-    """Resolve *path*, rejecting embedded NUL bytes on every platform."""
-    if "\x00" in str(path):
-        raise ValueError("embedded null byte")
-    return path.resolve()
-
-
-def _resolved_list(
-    values: dict[str, object],
-    key: str,
-    *,
-    base: Path,
-    pyproject: Path,
-    table: str,
-    allow_outside_base: bool = False,
-) -> list[Path]:
-    """Resolve ``values[key]`` against *base*, rejecting absolute or escaping paths."""
-    raw = values.get(key)
-    if raw is None:
-        return []
-    entries = _require_string_list(raw, key=key, pyproject=pyproject, table=table)
-    resolved: list[Path] = []
-    prefix = f"[tool.{table}] {key} in {pyproject} holds an entry"
-    try:
-        resolved_base = _resolve_safe(base)
-        for entry in entries:
-            pos = len(resolved) + 1
-            if PurePosixPath(entry).is_absolute() or PureWindowsPath(entry).anchor:
-                raise ConfigError(
-                    f"{prefix} (number {pos}) that must be relative to the pyproject directory"
-                )
-            candidate = _resolve_safe(resolved_base / entry)
-            if not allow_outside_base and not candidate.is_relative_to(resolved_base):
-                raise ConfigError(
-                    f"{prefix} (number {pos}) that escapes the pyproject directory"
-                )
-            resolved.append(candidate)
-    except _UNRESOLVABLE as exc:
-        # Named by 1-based position and never quoted: fault may be a control character.
-        raise ConfigError(
-            f"{prefix} (number {len(resolved) + 1}) that cannot be resolved as a path: "
-            f"{_path_fault(exc)}"
-        ) from exc
-    return resolved
-
-
-def _path_fault(exc: Exception) -> str:
-    """Why ``Path.resolve`` refused a path, without quoting the path or error text."""
-    if isinstance(exc, ValueError):
-        return "it holds a character no file name can carry"
-    return type(exc).__name__
-
-
-def _resolved_target(path: Path) -> Path:
-    """*path* resolved, or :class:`ConfigError` when it cannot be."""
-    try:
-        return _resolve_safe(path)
-    except _UNRESOLVABLE as exc:
-        raise ConfigError(
-            f"cannot resolve the path to search for a {_PYPROJECT_NAME}: "
-            f"{_path_fault(exc)}"
-        ) from exc
-
-
 def _shown(pyproject: Path, start: Path, *, is_file: IsFileFn) -> Path:
     """*pyproject* as a diagnostic names it: relative to the directory the walk began in.
 
@@ -252,18 +153,6 @@ def _shown(pyproject: Path, start: Path, *, is_file: IsFileFn) -> Path:
     return Path(os.path.relpath(pyproject, origin))
 
 
-def _parse(pyproject: Path, read_text: ReadTextFn, *, shown: Path) -> object:
-    """Parse *pyproject*, converting read, decode, and recursion errors to ConfigError."""
-    try:
-        return tomllib.loads(read_text(pyproject))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as exc:
-        raise ConfigError(f"cannot read or parse {shown}: {_reason(exc)}") from exc
-    except RecursionError as exc:
-        raise ConfigError(
-            f"cannot read or parse {shown}: it nests deeper than the parser can follow"
-        ) from exc
-
-
 def _reason(exc: Exception) -> str:
     """*exc* as a diagnostic quotes it, without the absolute path an OSError carries.
 
@@ -273,16 +162,6 @@ def _reason(exc: Exception) -> str:
     if isinstance(exc, OSError):
         return exc.strerror or type(exc).__name__
     return str(exc)
-
-
-def _is_world_writable(directory: Path) -> bool:
-    """True on POSIX when *directory* is world-writable (e.g. ``/tmp``)."""
-    if os.name != "posix":  # pragma: only-on win32
-        return False
-    try:  # pragma: only-on posix
-        return bool(os.stat(directory).st_mode & stat.S_IWOTH)
-    except OSError:  # pragma: only-on posix
-        return False
 
 
 def _bounded_ancestors(start: Path, stop: Path) -> list[Path]:
@@ -295,6 +174,35 @@ def _bounded_ancestors(start: Path, stop: Path) -> list[Path]:
     # partway: the guard above already proves the ceiling is on this list.
     upward = [here, *here.parents]
     return upward[: upward.index(ceiling) + 1]
+
+
+# Private src/ helpers imported after the shared seams, ConfigError, and path helpers
+# above are bound, then re-exported so callers import only pyproject_config.
+from pjcfg_gates import (  # noqa: E402 - follows bound primitives imported by src/
+    GateConfigSource as GateConfigSource,
+    WalkDirFn as WalkDirFn,
+    read_delegated_gate_path_lists as _read_delegated_gate_path_lists,
+    read_gate_path_lists as read_gate_path_lists,
+    read_gate_sources as read_gate_sources,
+)
+from pjcfg_ops import (  # noqa: E402 - follows bound primitives imported by src/
+    ALLOWED_NON_STAGE_TABLES as ALLOWED_NON_STAGE_TABLES,
+    GATES_FILENAME as GATES_FILENAME,
+    GLOBAL_ONLY_KEYS as GLOBAL_ONLY_KEYS,
+    OPS_ONLY_TABLES as OPS_ONLY_TABLES,
+    REPO_BOUNDED_KEYS as REPO_BOUNDED_KEYS,
+    _is_world_writable as _is_world_writable,
+    _parse as _parse,
+    _require_string_list as _require_string_list,
+    _resolve_safe as _resolve_safe,
+    _resolved_list as _resolved_list,
+    _resolved_target as _resolved_target,
+    _tool_table as _tool_table,
+    _tool_table_optional as _tool_table_optional,
+    find_repo_root as find_repo_root,
+    read_ops_config as read_ops_config,
+    validate_exclude_glob as validate_exclude_glob,
+)
 
 
 def nearest(start: Path, *, is_file: IsFileFn, stop: Path | None = None) -> Path | None:
@@ -392,6 +300,18 @@ def read_path_lists_if_present(
     allow_outside_base: bool = False,
 ) -> dict[str, list[Path]] | None:
     """Like :func:`read_path_lists`, returning ``None`` when ``[tool.<table>]`` is absent."""
+    if table not in OPS_ONLY_TABLES:
+        delegated = _read_delegated_gate_path_lists(
+            start,
+            table=table,
+            keys=keys,
+            is_file=is_file,
+            read_text=read_text,
+            stop=stop,
+            allow_outside_base=allow_outside_base,
+        )
+        if delegated is not None:
+            return delegated
     pyproject = nearest(start, is_file=is_file, stop=stop)
     if pyproject is None:
         return None

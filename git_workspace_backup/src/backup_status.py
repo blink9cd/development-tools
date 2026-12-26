@@ -316,7 +316,7 @@ def judge(facts: StatusFacts) -> Verdict:
 
 
 def _titled(title: str, lines: tuple[str, ...]) -> tuple[str, ...]:
-    """*lines* under a heading, which ``agent_status`` reads as "no reason"; none for none."""
+    """*lines* under a section heading separating them from problems; none for none."""
     return (f"{title}:", *lines) if lines else ()
 
 

@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "development-tools"
-version = "0.6.0"
+version = "0.6.1"
 description = "Tools for working with a git workspace: a daily, verified backup of a checkout's un-pushed work to iCloud Drive"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -76,7 +76,9 @@ mypy_path = [
   "$MYPY_CONFIG_FILE_DIR/os_schedule_gen/src",
   "$MYPY_CONFIG_FILE_DIR/atomic_write",
   "$MYPY_CONFIG_FILE_DIR/pyproject_config",
+  "$MYPY_CONFIG_FILE_DIR/pyproject_config/src",
   "$MYPY_CONFIG_FILE_DIR/nested_checkout",
+  "$MYPY_CONFIG_FILE_DIR/venv_prune",
   "$MYPY_CONFIG_FILE_DIR/run_lock",
   "$MYPY_CONFIG_FILE_DIR/launchd_agent",
   "$MYPY_CONFIG_FILE_DIR/launchd_agent/src",

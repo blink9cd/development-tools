@@ -10,8 +10,8 @@ The spawn lives in ``boundedrun_spawn`` and the streaming entry point's own ``Po
 ``boundedrun_stream``; this module is only the order a capturing run's drain follows:
 containment first, then the timed wait (``boundedrun_drain``), under the memory watchdog when
 a limit is set (``boundedrun_memory``), and the release however it ends. The containment
-itself and the release stay in ``bounded_run.py``, beside the Windows job they manage, and
-arrive here as arguments.
+itself and the release are wired from ``bounded_run.py`` (backed by ``src/boundedrun_winjob.py``
+for Windows job objects) and arrive here as arguments.
 
 Entry point assumptions
 -----------------------

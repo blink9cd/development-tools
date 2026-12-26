@@ -64,7 +64,7 @@ if sys.platform == "win32":  # pragma: only-on win32
     from ctypes import wintypes
 
     #: What ``private=True`` makes a missing parent with: here, the permissions of the folder
-    #: above. Python turns 0o700 into a list naming the owner, SYSTEM, and Administrators, and
+    #: above. Python turns 0o700 into a list naming the file account, SYSTEM, and Administrators, and
     #: a folder an elevated run makes is owned by Administrators, so that list would shut the
     #: same user's ordinary runs out for good.
     _PRIVATE_DIR_MODE = 0o777
@@ -183,13 +183,13 @@ if sys.platform == "win32":  # pragma: only-on win32
             wintypes.DWORD,
             *(ctypes.c_void_p,) * 5,
         )
-        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        file_sid, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
         # Unlike the calls _check serves, this one answers with the error code itself.
         code = advapi32.GetSecurityInfo(
             msvcrt.get_osfhandle(fd),
             _SE_FILE_OBJECT,
             _OWNER_SECURITY_INFORMATION,
-            ctypes.byref(owner),
+            ctypes.byref(file_sid),
             None,
             None,
             None,
@@ -198,7 +198,7 @@ if sys.platform == "win32":  # pragma: only-on win32
         if code:
             raise ctypes.WinError(code)
         try:
-            return _sid_text(owner)
+            return _sid_text(file_sid)
         finally:
             _local_free(descriptor)
 

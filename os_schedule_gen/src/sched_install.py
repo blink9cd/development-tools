@@ -6,8 +6,7 @@ environment, systemd presence, and subprocess execution) flows through
 :class:`InstallHost` so tests are 100% host-isolated and exercise every OS branch
 from a single machine.
 
-Entry point assumptions: called by ``sched_cli.run`` after input validation; stays at
-the Python 3.9 floor like the rest of the package.
+Entry point assumptions: called by ``sched_cli.run`` after input validation.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ _DIR_MODE = 0o700
 _DIR_OPEN_FLAGS = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
-#: Absolute path to macOS launchctl so PATH does not hijack registration commands.
+#: Absolute path to macOS launchctl so PATH cannot hijack registration commands.
 _LAUNCHCTL = "/bin/launchctl"
 #: Staging folder under home for Task Scheduler XML files during --install/--uninstall.
 _TASK_STAGE_DIR = ".os_schedule_gen"
@@ -62,6 +61,7 @@ class InstallHost:
     run_cmd: Callable[[List[str]], CommandResult]
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    is_file: Callable[[str], bool] = os.path.isfile
 
 
 @dataclass(frozen=True)
@@ -143,22 +143,22 @@ def build_install_plan(
             commands=tuple(cmds),
         )
     if target == "systemd":
+        systemctl = sched_hosts.resolve_systemctl(host.is_file)
         unit_dir = sa.systemd_unit_dir(host.home, host.environ)
         return InstallPlan(
             target=target,
             directories=(unit_dir,),
             files=tuple((unit_dir / fname, data) for fname, data in rendered),
             commands=(
-                PlanCommand(("systemctl", "--user", "daemon-reload")),
-                PlanCommand(
-                    ("systemctl", "--user", "enable", "--now", f"{name}.timer")
-                ),
+                PlanCommand((systemctl, "--user", "daemon-reload")),
+                PlanCommand((systemctl, "--user", "enable", "--now", f"{name}.timer")),
             ),
         )
+    schtasks = sched_hosts.resolve_schtasks(host.environ)
     stage_dir = host.home / _TASK_STAGE_DIR
     xml_path = stage_dir / rendered[0][0]
     create_argv: Tuple[str, ...] = (
-        "schtasks", "/Create", "/TN", f"\\{name}", "/XML", str(xml_path),
+        schtasks, "/Create", "/TN", f"\\{name}", "/XML", str(xml_path),
         *(("/F",) if force else ()),
     )  # fmt: skip
     return InstallPlan(
@@ -180,19 +180,21 @@ def build_uninstall_plan(target: str, name: str, host: InstallHost) -> Uninstall
             target, (cmd,), (sa.launchd_plist_path(host.home, name),), ()
         )
     if target == "systemd":
+        systemctl = sched_hosts.resolve_systemctl(host.is_file)
         unit_dir = sa.systemd_unit_dir(host.home, host.environ)
         disable = PlanCommand(
-            ("systemctl", "--user", "disable", "--now", f"{name}.timer"),
+            (systemctl, "--user", "disable", "--now", f"{name}.timer"),
             tolerate_not_found=True,
         )
         return UninstallPlan(
             target,
             (disable,),
             (unit_dir / f"{name}.service", unit_dir / f"{name}.timer"),
-            (PlanCommand(("systemctl", "--user", "daemon-reload")),),
+            (PlanCommand((systemctl, "--user", "daemon-reload")),),
         )
+    schtasks = sched_hosts.resolve_schtasks(host.environ)
     delete = PlanCommand(
-        ("schtasks", "/Delete", "/TN", f"\\{name}", "/F"), tolerate_not_found=True
+        (schtasks, "/Delete", "/TN", f"\\{name}", "/F"), tolerate_not_found=True
     )
     return UninstallPlan(
         target, (delete,), (host.home / _TASK_STAGE_DIR / f"{name}.xml",), ()
@@ -446,7 +448,10 @@ def run_install_or_uninstall(
     name: str = args.name
     apply_flag = bool(args.apply)
     if args.uninstall:
-        uplan = build_uninstall_plan(target, name, machine)
+        try:
+            uplan = build_uninstall_plan(target, name, machine)
+        except ValueError as exc:
+            return refuse_fn(str(exc))
         if not apply_flag:
             sys.stdout.write(format_uninstall_plan(uplan))
             return _EXIT_OK
@@ -456,14 +461,17 @@ def run_install_or_uninstall(
     if isinstance(rendered, int):
         return rendered
     force = bool(args.force)
-    iplan = build_install_plan(
-        target,
-        name,
-        rendered,
-        machine,
-        log_dir=args.log_dir,
-        force=force,
-    )
+    try:
+        iplan = build_install_plan(
+            target,
+            name,
+            rendered,
+            machine,
+            log_dir=args.log_dir,
+            force=force,
+        )
+    except ValueError as exc:
+        return refuse_fn(str(exc))
     if not apply_flag:
         sys.stdout.write(format_install_plan(iplan))
         return _EXIT_OK

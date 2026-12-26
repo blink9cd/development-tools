@@ -9,7 +9,6 @@ TTY (or uses explicit options non-interactively) to classify each path as ``extr
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ from backup_config import (
     expand_home,
 )
 from backup_drift import DriftError, list_ignored
-from backup_fs import atomic_write_text
+from backup_fs import PRIVATE_FILE_MODE, atomic_write
 from backup_proc import RunCmd
 from backup_run import EXIT_OK
 
@@ -56,6 +55,11 @@ class InitRequest:
     apply: bool
 
 
+def _toml_string(value: str) -> str:
+    """Encode *value* as a TOML 1.0 basic string, preserving non-BMP Unicode."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def render_config(
     *,
     destination: str,
@@ -65,7 +69,7 @@ def render_config(
 ) -> str:
     """Render a standalone ``.workspace-backup.toml`` document."""
     lines = [
-        f"destination = {json.dumps(destination)}",
+        f"destination = {_toml_string(destination)}",
         f"keep = {DEFAULT_KEEP}",
         f"extras = {_format_string_list(extras)}",
         f"regenerable = {_format_string_list(regenerable)}",
@@ -76,7 +80,7 @@ def render_config(
         lines.append("")
         lines.append("# Unclassified ignored paths (move into extras or regenerable):")
         for path in unclassified:
-            lines.append(f"#   {json.dumps(path)}")
+            lines.append(f"#   {_toml_string(path)}")
     return "\n".join(lines) + "\n"
 
 
@@ -127,7 +131,7 @@ def run_init(
 
 def _format_string_list(items: Sequence[str]) -> str:
     """Format *items* as a TOML array of quoted strings."""
-    return "[" + ", ".join(json.dumps(item) for item in items) + "]"
+    return "[" + ", ".join(_toml_string(item) for item in items) + "]"
 
 
 def _validate_destination(raw: str, home: Path) -> str:
@@ -227,7 +231,13 @@ def _finish_write(
 
 
 def _write_config(target: Path, rendered: str) -> None:
-    """Write *rendered* to *target* atomically, refusing to overwrite an existing path."""
-    if os.path.lexists(target):
-        raise Refused(f"{target} already exists; remove it first or edit it directly")
-    atomic_write_text(target, rendered)
+    """Create *target* atomically with *rendered*, refusing if anything already exists."""
+    try:
+        atomic_write.create_bytes(
+            target, rendered.encode("utf-8"), mode=PRIVATE_FILE_MODE
+        )
+    except FileExistsError as exc:
+        shown = stdio_utf8.spell_unsafe(str(target))
+        raise Refused(
+            f"{shown} already exists; remove it first or edit it directly"
+        ) from exc

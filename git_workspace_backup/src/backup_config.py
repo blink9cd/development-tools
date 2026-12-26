@@ -105,15 +105,33 @@ def load_config(
     is_file: pyproject_config.IsFileFn = pyproject_config.default_is_file,
     read_text: pyproject_config.ReadTextFn = pyproject_config.default_read_text,
 ) -> BackupConfig:
-    """The validated config from ``.workspace-backup.toml`` at *start*, else nearest pyproject.toml."""
+    """The validated config from ``.workspace-backup.toml``, ``config/ops/workspace_backup.toml``, or pyproject."""
     standalone = start / STANDALONE_CONFIG
     if is_file(standalone):
         return _load_standalone(standalone, read_text, home)
     try:
+        repo_root = (
+            pyproject_config.find_repo_root(start)
+            if is_file is pyproject_config.default_is_file
+            else None
+        )
+        ops_root = (
+            repo_root
+            if repo_root is not None
+            else pyproject_config._resolved_target(start)
+        )
+        ops_file = ops_root / "config" / "ops" / f"{TABLE}.toml"
+        if is_file(ops_file):
+            _, ops_table = pyproject_config.read_ops_config(
+                ops_root, TABLE, is_file=is_file, read_text=read_text
+            )
+            if not ops_table:
+                raise ConfigError(f"{ops_file}: configuration is empty")
+            return _validated(ops_file, ops_table, home)
         found = pyproject_config.read_tool_table(
             start, table=TABLE, is_file=is_file, read_text=read_text
         )
-    except pyproject_config.ConfigError as exc:
+    except (pyproject_config.ConfigError, ValueError, OSError, RuntimeError) as exc:
         raise ConfigError(str(exc)) from exc
     if found is None:
         raise ConfigError(
@@ -135,7 +153,7 @@ def _load_standalone(
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     try:
         parsed = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
         raise ConfigError(f"malformed TOML in {path}: {exc}") from exc
     if not parsed:
         raise ConfigError(f"{path}: configuration is empty")

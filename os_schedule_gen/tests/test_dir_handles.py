@@ -138,6 +138,7 @@ class HandleTestCase(unittest.TestCase):
             environ={},
             has_systemd=True,
             run_cmd=self.run_command,
+            is_file=lambda p: p == "/usr/bin/systemctl",
         )
         args = sa.build_parser().parse_args(["--name", "job", *extra])
         out, err = io.StringIO(), io.StringIO()
@@ -236,8 +237,8 @@ class InstallThroughHandleTests(HandleTestCase):
         self.assertEqual(
             self.commands,
             [
-                ("systemctl --user daemon-reload", 0),
-                ("systemctl --user enable --now job.timer", 0),
+                ("/usr/bin/systemctl --user daemon-reload", 0),
+                ("/usr/bin/systemctl --user enable --now job.timer", 0),
             ],
         )
 
@@ -282,7 +283,9 @@ class UninstallThroughHandleTests(HandleTestCase):
 
     def assert_reloaded(self) -> None:
         """The closing command ran, with no handle still open."""
-        self.assertEqual(self.commands[-1], ("systemctl --user daemon-reload", 0))
+        self.assertEqual(
+            self.commands[-1], ("/usr/bin/systemctl --user daemon-reload", 0)
+        )
 
     def test_each_file_is_removed_through_its_own_handle(self) -> None:
         self.units.mkdir(parents=True)
@@ -335,7 +338,7 @@ class UninstallThroughHandleTests(HandleTestCase):
         self.assertIn(f"could not remove {self.service}: busy", err)
         self.assertTrue(self.service.exists())
         self.assert_one_handle_used_and_closed(self.units)
-        self.assertNotIn(("systemctl --user daemon-reload", 0), self.commands)
+        self.assertNotIn(("/usr/bin/systemctl --user daemon-reload", 0), self.commands)
 
 
 if __name__ == "__main__":

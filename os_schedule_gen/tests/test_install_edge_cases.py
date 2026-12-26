@@ -19,6 +19,7 @@ import sched_install
 
 _PROGRAM = "/opt/example/bin/report"
 _BASE = ["--name", "nightly", "--time", "02:30", "--program", _PROGRAM]
+_SCHTASKS = r"C:\Windows\System32\schtasks.exe"
 
 
 class _FakeRunner:
@@ -61,6 +62,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
             environ=dict(environ or {}),
             has_systemd=has_systemd,
             run_cmd=runner,
+            is_file=lambda p: p == "/usr/bin/systemctl",
         )
         return host, runner
 
@@ -134,9 +136,9 @@ class InstallEdgeCaseTests(unittest.TestCase):
         # launchd exit 113 and exit 3
         for rc, stderr in ((113, "Could not find service"), (3, "No such process")):
             with self.subTest(target="launchd", rc=rc):
-                agents = self.home / "Library" / "LaunchAgents"
-                agents.mkdir(parents=True, exist_ok=True)
-                plist = agents / "nightly.plist"
+                launch_agents_dir = self.home / "Library" / "LaunchAgents"
+                launch_agents_dir.mkdir(parents=True, exist_ok=True)
+                plist = launch_agents_dir / "nightly.plist"
                 plist.write_bytes(b"orphan")
                 cmd = ("/bin/launchctl", "bootout", "gui/501/nightly")
                 host, _runner = self._make_host(
@@ -155,7 +157,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
         svc, tmr = unit_dir / "nightly.service", unit_dir / "nightly.timer"
         svc.write_bytes(b"s")
         tmr.write_bytes(b"t")
-        sys_cmd = ("systemctl", "--user", "disable", "--now", "nightly.timer")
+        sys_cmd = ("/usr/bin/systemctl", "--user", "disable", "--now", "nightly.timer")
         host_sys, runner_sys = self._make_host(
             "linux",
             responses={
@@ -177,7 +179,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
         stage.mkdir(parents=True, exist_ok=True)
         xml = stage / "nightly.xml"
         xml.write_bytes(b"x")
-        win_cmd = ("schtasks", "/Delete", "/TN", r"\nightly", "/F")
+        win_cmd = (_SCHTASKS, "/Delete", "/TN", r"\nightly", "/F")
         host_win, _runner_win = self._make_host(
             "win32",
             responses={
@@ -197,7 +199,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
         stage.mkdir(parents=True, exist_ok=True)
         xml = stage / "nightly.xml"
         xml.write_bytes(b"keep")
-        win_cmd = ("schtasks", "/Delete", "/TN", r"\nightly", "/F")
+        win_cmd = (_SCHTASKS, "/Delete", "/TN", r"\nightly", "/F")
         host_win, _runner = self._make_host(
             "win32",
             responses={
@@ -237,7 +239,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
 
         uplan = sched_install.build_uninstall_plan("task-xml", "nightly", host)
         formatted_u = sched_install.format_uninstall_plan(uplan)
-        self.assertIn(r"schtasks /Delete /TN \nightly /F", formatted_u)
+        self.assertIn(f"{_SCHTASKS} /Delete /TN \\nightly /F", formatted_u)
         self.assertNotIn("'", formatted_u)
 
     def test_has_systemd_user_manager_probes_run_dir_and_runtime_dir(self) -> None:
@@ -302,7 +304,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
         svc, tmr = unit_dir / "nightly.service", unit_dir / "nightly.timer"
         svc.write_bytes(b"s")
         tmr.write_bytes(b"t")
-        sys_cmd = ("systemctl", "--user", "disable", "--now", "nightly.timer")
+        sys_cmd = ("/usr/bin/systemctl", "--user", "disable", "--now", "nightly.timer")
         host, _runner = self._make_host(
             "linux",
             responses={
@@ -426,7 +428,7 @@ class InstallEdgeCaseTests(unittest.TestCase):
     def test_fresh_install_rolls_back_on_failure_while_force_keeps_files(self) -> None:
         unit_dir = self.home / ".config" / "systemd" / "user"
         svc, tmr = unit_dir / "nightly.service", unit_dir / "nightly.timer"
-        enable = ("systemctl", "--user", "enable", "--now", "nightly.timer")
+        enable = ("/usr/bin/systemctl", "--user", "enable", "--now", "nightly.timer")
 
         # Fresh install: registration command fails -> newly written units are removed.
         host_fresh, _r1 = self._make_host(

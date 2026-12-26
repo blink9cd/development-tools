@@ -2,7 +2,7 @@
 """Grouped suite: ``private=True`` refuses a planted parent, a planted lock file, and a mode.
 
 Another user cannot be conjured in a test, so another user's ownership is simulated: on POSIX
-``_euid`` reports some other user, and on Windows ``_owner_sid`` some other owner. A hard link
+``_euid`` reports some other user, and on Windows ``_owner_sid`` some other account. A hard link
 and a FIFO are real. What only Windows can show is in ``test_private_windows.py``.
 
 Entry point assumptions: loaded by the folder's aggregator, or run alone. The insert below

@@ -81,7 +81,7 @@ def _run(*argv: str) -> tuple[int, str, str]:
 
 
 class OutputDirAndAtomicPublishTests(unittest.TestCase):
-    """M1/M2: 0700 dir creation, symlink refusal, and atomic no-overwrite publish."""
+    """0700 dir creation, symlink refusal, and atomic no-overwrite publish."""
 
     def setUp(self) -> None:
         holder = tempfile.TemporaryDirectory()
@@ -179,7 +179,7 @@ class OutputDirAndAtomicPublishTests(unittest.TestCase):
 
 
 class TaskXmlWarningTests(unittest.TestCase):
-    """M3: stderr warnings for Task Scheduler %NAME% expansion and .bat/.cmd targets."""
+    """Stderr warnings for Task Scheduler %NAME% expansion and .bat/.cmd targets."""
 
     def test_warns_on_percent_expansion_in_task_xml_fields(self) -> None:
         for extra in (
@@ -285,7 +285,7 @@ class TaskXmlWarningTests(unittest.TestCase):
 
 
 class SecretRedactionAndValidationTests(unittest.TestCase):
-    """Low findings: redaction, launchd validation, controls, ISO-8601, empty program, names."""
+    """Redaction, launchd validation, controls, ISO-8601, empty program, and names."""
 
     def test_env_errors_omit_raw_values(self) -> None:
         sentinel = "REDACT_ME_VALUE_999"
@@ -342,6 +342,9 @@ class SecretRedactionAndValidationTests(unittest.TestCase):
             sa.build_launchd_plist(
                 _DAILY, _PROGRAM, None, None, "", apps=("local.app\x00",)
             )
+        for bad_state in (Path("relative/state"), Path("/opt/state\nbad")):
+            with self.subTest(state_dir=bad_state), self.assertRaises(ValueError):
+                sa.build_launchd_plist(_DAILY, _PROGRAM, None, bad_state, "")
 
     def test_build_launchd_plist_refuses_non_posix_working_directory_and_script(
         self,

@@ -145,7 +145,7 @@ class AcquireTests(TempDirCase):
 
     @unittest.skipIf(sys.platform == "win32", "O_NONBLOCK/O_NOCTTY are POSIX flags")
     def test_open_lock_includes_nonblock_and_noctty_on_posix(self) -> None:
-        # L24: prevent blocking on a planted FIFO or acquiring a controlling terminal.
+        # Prevent blocking on a planted FIFO or acquiring a controlling terminal.
         self.assertTrue(run_lock._OPEN_LOCK & getattr(os, "O_NONBLOCK", 0))
         self.assertTrue(run_lock._OPEN_LOCK & getattr(os, "O_NOCTTY", 0))
 

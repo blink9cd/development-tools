@@ -20,6 +20,8 @@ import sched_install
 
 _PROGRAM = "/opt/example/bin/report"
 _BASE = ["--name", "nightly", "--time", "02:30", "--program", _PROGRAM]
+_SYSTEMCTL = "/usr/bin/systemctl"
+_SCHTASKS = r"C:\Windows\System32\schtasks.exe"
 
 
 def _posix_absolute(path: Path) -> str:
@@ -67,6 +69,7 @@ class InstallTestCase(unittest.TestCase):
             environ=dict(environ or {}),
             has_systemd=has_systemd,
             run_cmd=runner,
+            is_file=lambda p: p == "/usr/bin/systemctl",
         )
         return host, runner
 
@@ -127,9 +130,9 @@ class InstallPlanAndApplyTests(InstallTestCase):
         self,
     ) -> None:
         host, runner = self.make_host("darwin")
-        agents = self.home / "Library" / "LaunchAgents"
-        agents.mkdir(parents=True)
-        plist = agents / "nightly.plist"
+        launch_agents_dir = self.home / "Library" / "LaunchAgents"
+        launch_agents_dir.mkdir(parents=True)
+        plist = launch_agents_dir / "nightly.plist"
         plist.write_bytes(b"old")
 
         code, out, err = self.run_cli([*_BASE, "--install", "--apply"], host=host)
@@ -166,8 +169,8 @@ class InstallPlanAndApplyTests(InstallTestCase):
         code, out, err = self.run_cli(argv, host=host)
         self.assertEqual(code, 0, err)
         self.assertIn("Dry run (--install, target: systemd)", out)
-        self.assertIn("systemctl --user daemon-reload", out)
-        self.assertIn("systemctl --user enable --now nightly.timer", out)
+        self.assertIn("/usr/bin/systemctl --user daemon-reload", out)
+        self.assertIn("/usr/bin/systemctl --user enable --now nightly.timer", out)
         self.assertEqual(runner.calls, [])
 
         code2, _out2, err2 = self.run_cli([*argv, "--apply"], host=host)
@@ -178,8 +181,8 @@ class InstallPlanAndApplyTests(InstallTestCase):
         self.assertEqual(
             runner.calls,
             [
-                ["systemctl", "--user", "daemon-reload"],
-                ["systemctl", "--user", "enable", "--now", "nightly.timer"],
+                ["/usr/bin/systemctl", "--user", "daemon-reload"],
+                ["/usr/bin/systemctl", "--user", "enable", "--now", "nightly.timer"],
             ],
         )
 
@@ -193,7 +196,7 @@ class InstallPlanAndApplyTests(InstallTestCase):
         code, out, err = self.run_cli(argv, host=host)
         self.assertEqual(code, 0, err)
         self.assertIn("Dry run (--install, target: task-xml)", out)
-        self.assertIn("schtasks /Create /TN", out)
+        self.assertIn(r"C:\Windows\System32\schtasks.exe /Create /TN", out)
         self.assertEqual(runner.calls, [])
 
         code2, _out2, err2 = self.run_cli([*argv, "--apply"], host=host)
@@ -202,7 +205,7 @@ class InstallPlanAndApplyTests(InstallTestCase):
         self.assertTrue(xml_path.is_file())
         self.assertEqual(
             runner.calls,
-            [["schtasks", "/Create", "/TN", r"\nightly", "/XML", str(xml_path)]],
+            [[_SCHTASKS, "/Create", "/TN", r"\nightly", "/XML", str(xml_path)]],
         )
 
         host3, runner3 = self.make_host("win32")
@@ -210,7 +213,7 @@ class InstallPlanAndApplyTests(InstallTestCase):
         self.assertEqual(code3, 0, err3)
         self.assertEqual(
             runner3.calls,
-            [["schtasks", "/Create", "/TN", r"\nightly", "/XML", str(xml_path), "/F"]],
+            [[_SCHTASKS, "/Create", "/TN", r"\nightly", "/XML", str(xml_path), "/F"]],
         )
 
     def test_install_explicit_target_overrides_host_platform(self) -> None:
@@ -227,9 +230,9 @@ class UninstallPlanAndApplyTests(InstallTestCase):
 
     def test_launchd_uninstall_dry_run_and_apply(self) -> None:
         host, runner = self.make_host("darwin")
-        agents = self.home / "Library" / "LaunchAgents"
-        agents.mkdir(parents=True)
-        plist = agents / "nightly.plist"
+        launch_agents_dir = self.home / "Library" / "LaunchAgents"
+        launch_agents_dir.mkdir(parents=True)
+        plist = launch_agents_dir / "nightly.plist"
         plist.write_bytes(b"plist")
 
         code, out, err = self.run_cli(["--name", "nightly", "--uninstall"], host=host)
@@ -261,8 +264,8 @@ class UninstallPlanAndApplyTests(InstallTestCase):
         code, out, err = self.run_cli(["--name", "nightly", "--uninstall"], host=host)
         self.assertEqual(code, 0, err)
         self.assertIn("Dry run (--uninstall, target: systemd)", out)
-        self.assertIn("systemctl --user disable --now nightly.timer", out)
-        self.assertIn("systemctl --user daemon-reload", out)
+        self.assertIn("/usr/bin/systemctl --user disable --now nightly.timer", out)
+        self.assertIn("/usr/bin/systemctl --user daemon-reload", out)
         self.assertEqual(runner.calls, [])
 
         code2, _out2, err2 = self.run_cli(
@@ -274,8 +277,8 @@ class UninstallPlanAndApplyTests(InstallTestCase):
         self.assertEqual(
             runner.calls,
             [
-                ["systemctl", "--user", "disable", "--now", "nightly.timer"],
-                ["systemctl", "--user", "daemon-reload"],
+                ["/usr/bin/systemctl", "--user", "disable", "--now", "nightly.timer"],
+                ["/usr/bin/systemctl", "--user", "daemon-reload"],
             ],
         )
 
@@ -284,14 +287,14 @@ class UninstallPlanAndApplyTests(InstallTestCase):
         code, out, err = self.run_cli(["--name", "nightly", "--uninstall"], host=host)
         self.assertEqual(code, 0, err)
         self.assertIn("Dry run (--uninstall, target: task-xml)", out)
-        self.assertIn("schtasks /Delete /TN", out)
+        self.assertIn(r"C:\Windows\System32\schtasks.exe /Delete /TN", out)
 
         code2, _out2, err2 = self.run_cli(
             ["--name", "nightly", "--uninstall", "--apply"], host=host
         )
         self.assertEqual(code2, 0, err2)
         self.assertEqual(
-            runner.calls, [["schtasks", "/Delete", "/TN", r"\nightly", "/F"]]
+            runner.calls, [[_SCHTASKS, "/Delete", "/TN", r"\nightly", "/F"]]
         )
 
 
@@ -373,9 +376,9 @@ class InstallRefusalAndErrorTests(InstallTestCase):
         self.assertIn("bootout error", err)
 
         host2, _runner2 = self.make_host("darwin")
-        agents = self.home / "Library" / "LaunchAgents"
-        agents.mkdir(parents=True)
-        (agents / "nightly.plist").write_bytes(b"plist")
+        launch_agents_dir = self.home / "Library" / "LaunchAgents"
+        launch_agents_dir.mkdir(parents=True)
+        (launch_agents_dir / "nightly.plist").write_bytes(b"plist")
         with mock.patch.object(os, "unlink", side_effect=OSError("busy")):
             code2, _out2, err2 = self.run_cli(
                 ["--name", "nightly", "--uninstall", "--apply"], host=host2
@@ -384,7 +387,7 @@ class InstallRefusalAndErrorTests(InstallTestCase):
         self.assertIn("busy", err2)
 
     def test_systemd_uninstall_post_command_failure_returns_exit_two(self) -> None:
-        reload_cmd = ("systemctl", "--user", "daemon-reload")
+        reload_cmd = ("/usr/bin/systemctl", "--user", "daemon-reload")
         host, _runner = self.make_host(
             "linux",
             responses={
