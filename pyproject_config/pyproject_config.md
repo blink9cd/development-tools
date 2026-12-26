@@ -84,10 +84,11 @@ name, so that boundary is the contract, not an apology for it.
 
 | Name | Purpose |
 | --- | --- |
-| `read_path_lists(start, *, table, keys, is_file, read_text)` | Every requested key from `[tool.<table>]` in the nearest pyproject above `start`, resolved. Absent keys come back as `[]`, so a caller can index the result directly |
-| `read_tool_table(start, *, table, is_file, read_text)` | The same walk, raw: `(pyproject, table)` for the nearest pyproject above `start`, or `None` when there is none. For a consumer whose keys are not path lists |
-| `nearest(start, *, is_file)` | Which `pyproject.toml` answers for `start`, without reading it: the walk with the parse taken off, so a consumer can tell one source from another by identity |
-| `chain(start, *, stop, is_file)` | Every `pyproject.toml` from `start` up to and including `stop`, nearest first, for config that accumulates down a tree rather than being answered by one file. A `start` outside `stop` yields `()`: the bound keeps anything above the checkout from changing a verdict, and what to do about a subject reached from outside it is the caller's policy |
+| `read_path_lists(start, *, table, keys, is_file, read_text, stop=None, allow_outside_base=False)` | Every requested key from `[tool.<table>]` in the nearest pyproject above `start`, resolved. Absent keys come back as `[]`, so a caller can index the result directly. Absolute entries are rejected, and entries escaping the pyproject directory are rejected unless `allow_outside_base=True` |
+| `read_path_lists_if_present(start, *, table, keys, is_file, read_text, stop=None, allow_outside_base=False)` | Like `read_path_lists`, returning `None` when no `pyproject.toml` is found or `[tool.<table>]` is absent, so a caller walking a `chain()` can skip files without its table |
+| `read_tool_table(start, *, table, is_file, read_text, stop=None)` | The same walk, raw: `(pyproject, table)` for the nearest pyproject above `start`, or `None` when there is none. For a consumer whose keys are not path lists |
+| `nearest(start, *, is_file, stop=None)` | Which `pyproject.toml` answers for `start`, without reading it: the walk with the parse taken off, so a consumer can tell one source from another by identity. When `stop` is given, bounds the walk at `stop`; otherwise, with `default_is_file`, stops before POSIX world-writable ancestors and after the enclosing git checkout root |
+| `chain(start, *, stop, is_file)` | Every `pyproject.toml` from `start` up to and including `stop`, nearest first, for config that **accumulates** down a tree rather than being answered by one file. A `start` outside `stop` yields `()`: the bound keeps anything above the checkout from changing a verdict, and what to do about a subject reached from outside it is the caller's policy |
 | `is_under(path, roots)` | Is `path` one of `roots`, or beneath one? The subtree rule behind every exclude list |
 | `dead_paths(configured, prospective, *, exists)` | Split entries that no longer resolve into `(gating, absent)` |
 | `ConfigError` | Exit-2-class failure: config that could not be trusted (see *The error contract* below). Never raised for merely *absent* config. Its message names the `pyproject.toml` relative to the directory the walk starts in (the target `start`, or a file target's own directory), never absolutely, because consumers print it on stderr |
@@ -114,21 +115,20 @@ first arrives as the parser's own decode error:
 | bytes that are not UTF-8 | `UnicodeDecodeError` | `ConfigError` |
 | a directory, or a file that cannot be read, at the path | `OSError` | `ConfigError`, quoting the error's own text and never its absolute path |
 | a document nested too deeply to parse (arrays, inline tables, a dotted key) | `RecursionError` | `ConfigError`: "it nests deeper than the parser can follow" |
+| a `[tool]` or `[tool.<table>]` entry that is not a table | none: the validator refuses it | `ConfigError` naming the malformed table and the file |
 | a path-list key that is not a list of strings | none: the validator refuses it | `ConfigError` naming the table, the key, and the file |
 | a path-list entry that cannot be a path (TOML's `\u0000` escape yields a NUL) | `ValueError` from `Path.resolve` | `ConfigError` naming the table, the key, the file, and the entry's position counted from 1, never the entry's value |
 | a target path that cannot be resolved (a NUL in `start`, or in `chain`'s `stop`) | `ValueError` from `Path.resolve` | `ConfigError` from `nearest`, `chain`, and both readers: nothing can say which file would have answered |
 | an entry or a target the filesystem refuses to resolve (a relative target under a vanished working directory, say) | `OSError` from `Path.resolve` | `ConfigError` as in the two rows above, whose message names only the error's type (`FileNotFoundError`), because the error's own text carries the absolute path |
 | an entry or a target inside a symlink loop, on Python before 3.13 | `RuntimeError` from `Path.resolve` | the same: `ConfigError` naming only the error's type |
+| an absolute path-list entry, or a relative entry that escapes the pyproject directory (unless `allow_outside_base=True`) | none: the validator refuses it | `ConfigError` naming the table, the key, the file, and the entry's position counted from 1, never the entry's value |
 
-Two things stay outside it, both on purpose:
+One thing stays **outside** it, on purpose:
 
-- **A wrong-shaped table on the way down is absence, not an error.** A `tool` key that
-  is not a table, or a `[tool]` entry under the consumer's name that is not one, reads
-  as "this pyproject does not configure the tool" and yields an empty table.
-- **`is_under` resolves the path it is handed and converts nothing.** It is a predicate
-  over paths a walk already produced, so whatever `Path.resolve` raises leaves it
-  unchanged. That includes one a real tree can produce: the `RuntimeError` a symlink
-  loop raises on Python before 3.13.
+- **`is_under` returns `False` when `path` cannot be resolved.** It is a predicate over
+  paths a walk already produced, so `(OSError, RuntimeError, ValueError)` from
+  `Path.resolve` (including a symlink loop on Python before 3.13) yields `False` rather
+  than crashing the caller or silently excluding the path.
 
 The suite states the contract as a property as well as by example: `read_tool_table`
 and `read_path_lists` each have a property test that accepts only the documented result
@@ -156,15 +156,15 @@ def read_config(start, *, is_file, read_text) -> Config:
 Keep the seams injected all the way down from the entry point, passing
 `default_is_file` / `default_read_text` in `main()`. That is what lets a consumer's
 own tests drive the unreadable-file and malformed-value branches without writing a
-real file, and it is why this module performs no I/O of its own beyond
-`Path.resolve`.
+real file. What the module reads on its own is limited to resolving paths and, on the
+unbounded walk, checking whether a folder is world-writable or a git checkout's root.
 
 ## Notes
 
 - **Python 3.11+**, for the stdlib `tomllib`; this project's floor, 3.12, clears
   it.
-- **Pure and stateless.** No I/O of its own beyond `Path.resolve`, no config of its
-  own, no import-time failure mode.
+- **Stateless.** It holds no state and has no config of its own. It imports
+  `nested_checkout` from the folder beside its own, so the two are copied together.
 - **One walk, one parse.** All requested keys are read from the first pyproject
   found, so asking for three keys does not open the file three times.
 

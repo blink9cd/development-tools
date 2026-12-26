@@ -6,21 +6,23 @@ module on ``sys.path``.
 
 Why these sit apart
 -------------------
-They keep ``bounded_run.py`` to a reviewable length. These are transcriptions of the Win32
-headers (structure layouts and the function table) with no behavior of their own; the job API that
-calls through them, and the containment that drives it, stay in ``bounded_run.py`` beside the
-spawn they are part of. ``bounded_run`` re-exports each name, so its tests read them where they
-always have.
+They keep ``bounded_run.py`` and ``boundedrun_winjob.py`` to a reviewable length. These are
+transcriptions of the Win32 headers (structure layouts and the function table) with no behavior
+of their own; the job API and IOCP watcher that call through them live in
+``boundedrun_winjob.py``, and ``bounded_run`` re-exports the layout names so its tests read them
+where they always have.
 
 Entry point assumptions
 -----------------------
-Imported by ``bounded_run`` alone. Standard library only, and importable on every host: nothing
-here loads a library.
+Imported by ``bounded_run`` and ``boundedrun_winjob`` alone. Standard library only, and
+importable on every host: nothing here loads a library.
 """
 
 from __future__ import annotations
 
 import ctypes
+import ntpath
+import os
 
 
 class _ThreadEntry32(ctypes.Structure):
@@ -66,17 +68,68 @@ class _JobExtendedLimits(ctypes.Structure):
     )
 
 
+class _JobBasicAccountingInfo(ctypes.Structure):
+    """``JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`` (winnt.h): active process counts."""
+
+    _fields_ = (
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", ctypes.c_uint32),
+        ("TotalProcesses", ctypes.c_uint32),
+        ("ActiveProcesses", ctypes.c_uint32),
+        ("TotalTerminatedProcesses", ctypes.c_uint32),
+    )
+
+
+class _JobAssociateCompletionPort(ctypes.Structure):
+    """``JOBOBJECT_ASSOCIATE_COMPLETION_PORT`` (winnt.h): IOCP notification binding."""
+
+    _fields_ = (
+        ("CompletionKey", ctypes.c_void_p),
+        ("CompletionPort", ctypes.c_void_p),
+    )
+
+
 # Win32 type names, so the table below reads like the headers it transcribes.
 _HANDLE, _DWORD, _BOOL = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
-_LIMITS_PTR = ctypes.POINTER(_JobExtendedLimits)
 _ENTRY_PTR = ctypes.POINTER(_ThreadEntry32)
+_DWORD_PTR = ctypes.POINTER(_DWORD)
+_ULONG_PTR = ctypes.c_size_t
 
 #: Every kernel32 function the job API calls, as (name, restype, argtypes). One table serves both
 #: the Windows binding and the tests' marshaled fakes, so the two cannot drift apart. The restype
 #: is not decoration: ctypes defaults to a C int, which truncates a HANDLE on 64-bit Windows.
 _KERNEL32_SIGNATURES = (
     ("CreateJobObjectW", _HANDLE, (ctypes.c_void_p, ctypes.c_wchar_p)),
-    ("SetInformationJobObject", _BOOL, (_HANDLE, ctypes.c_int, _LIMITS_PTR, _DWORD)),
+    (
+        "SetInformationJobObject",
+        _BOOL,
+        (_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD),
+    ),
+    (
+        "QueryInformationJobObject",
+        _BOOL,
+        (_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD, _DWORD_PTR),
+    ),
+    ("CreateIoCompletionPort", _HANDLE, (_HANDLE, _HANDLE, _ULONG_PTR, _DWORD)),
+    (
+        "GetQueuedCompletionStatus",
+        _BOOL,
+        (
+            _HANDLE,
+            _DWORD_PTR,
+            ctypes.POINTER(_ULONG_PTR),
+            ctypes.POINTER(ctypes.c_void_p),
+            _DWORD,
+        ),
+    ),
+    (
+        "PostQueuedCompletionStatus",
+        _BOOL,
+        (_HANDLE, _DWORD, _ULONG_PTR, ctypes.c_void_p),
+    ),
     ("OpenProcess", _HANDLE, (_DWORD, _BOOL, _DWORD)),
     ("AssignProcessToJobObject", _BOOL, (_HANDLE, _HANDLE)),
     ("CreateToolhelp32Snapshot", _HANDLE, (_DWORD, _DWORD)),
@@ -87,3 +140,13 @@ _KERNEL32_SIGNATURES = (
     ("TerminateJobObject", _BOOL, (_HANDLE, ctypes.c_uint32)),
     ("CloseHandle", _BOOL, (_HANDLE,)),
 )
+
+
+def taskkill_bin() -> str:
+    r"""Pin ``%SystemRoot%\System32\taskkill.exe`` when present, else ``"taskkill"``."""
+    root = os.environ.get("SystemRoot")
+    if root:
+        candidate = ntpath.join(root, "System32", "taskkill.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return "taskkill"

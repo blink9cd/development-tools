@@ -1,8 +1,9 @@
 """Judge a destination's health for ``--mode status``.
 
 Exit 2 means it cannot be judged: the agent is not installed, or no run record for the
-destination can be read. Exit 1 lists every problem found, then any notes; exit 0 is healthy,
-with notes. The verdict is a pure function of :class:`StatusFacts`, and a value it does not
+destination can be read. Exit 1 lists every problem found, then late reads and notes, each
+under a heading of its own, so a reader can tell them from the problems. Exit 75 means only
+that a read of its own ran out of time; exit 0 is healthy, with notes. The verdict is a pure function of :class:`StatusFacts`, and a value it does not
 recognize (an agent state, a run outcome, an upload summary) is a problem, never health.
 
 The upload grace exists because the scheduled run is followed by an upload that can
@@ -60,24 +61,23 @@ iCloud Drive folder, as backup_config names and resolves it.
 
 from __future__ import annotations
 
-import itertools
-import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple, TypeVar
 
-from backup_config import canonical_path, icloud_drive_root
-from backup_fs import sha256_bytes
-from backup_json import apfs_name_key
+import stdio_utf8
+
+from backup_fs import ReadTimedOut, call_bounded, sha256_bytes
 from backup_icloud import (
     UPLOAD_NONE,
     UPLOAD_NOT_ICLOUD,
     UPLOAD_PENDING,
+    UPLOAD_TIMED_OUT,
     UPLOAD_UPLOADED,
-    read_upload_states,
-    summarize_upload,
+    in_icloud_drive,
+    read_upload,
 )
 from backup_ledger import (
     LAST_RUN_NAME,
@@ -97,11 +97,13 @@ from backup_model import (
     RunRecord,
 )
 from backup_proc import RunCmd
+from backup_status_time import READ_AGENT, READ_MANIFEST, READ_UPLOAD
+from backup_untracked import untracked_snapshots
 from backup_machine import IDENTITY_SHOWN
 from backup_promote import (
     MANIFEST_READ_TIMEOUT_S,
     ReadBoundedFn,
-    read_manifest_beneath_destination,
+    read_manifest_or_late,
     parse_snapshot_name,
     split_snapshot_name,
 )
@@ -109,17 +111,21 @@ from backup_promote import (
 AGENT_LOADED = "loaded"
 AGENT_ABSENT = "absent"
 AGENT_UNKNOWN = "unknown"
+AGENT_TIMED_OUT = "timed out"
 STALE_AFTER = timedelta(hours=36)
 UPLOAD_GRACE = timedelta(hours=24)
 EXIT_HEALTHY = 0
 EXIT_ATTENTION = 1
 EXIT_UNJUDGED = 2
+#: launchd_agent's EXIT_TIMED_OUT, restated because this module imports no shared library.
+EXIT_TIMED_OUT = 75
 #: Prune keeps ``keep`` complete and at most ``keep`` incomplete snapshots, so a ledger
 #: holding more than this many times ``keep`` means pruning is not keeping up.
 MAX_SNAPSHOTS_PER_KEEP = 2
-#: How many destination entries are examined for untracked snapshot folders: a destination
-#: grown huge costs a partial note, never an unbounded listing.
-UNTRACKED_SCAN_LIMIT = 10_000
+#: How long the destination may take to list, in seconds. It is listed for a note alone, so an
+#: iCloud Drive that never answers costs that note, not the failures already read. The wait
+#: comes out of the manifest's share of status's budget (backup_status_time).
+LISTING_LIMIT_S = 5.0
 #: How many untracked snapshot folders the note names before it counts the rest.
 UNTRACKED_NAMED = 5
 _HOUR = timedelta(hours=1)
@@ -127,7 +133,10 @@ _NO_TIME = timedelta(0)
 #: Last-run outcomes that are not a problem by themselves.
 _UNREMARKABLE_OUTCOMES = frozenset({OUTCOME_COMPLETE, OUTCOME_SKIPPED})
 #: Upload summaries a verdict can act on; any other value is an unreadable upload state.
-_KNOWN_UPLOADS = frozenset({UPLOAD_UPLOADED, UPLOAD_PENDING, UPLOAD_NOT_ICLOUD})
+_KNOWN_UPLOADS = frozenset(
+    {UPLOAD_UPLOADED, UPLOAD_PENDING, UPLOAD_NOT_ICLOUD, UPLOAD_TIMED_OUT}
+)
+_LATE_MANIFEST = "the newest snapshot's manifest (its files' upload was not checked)"
 _ICLOUD_DRIVE_OFF = (
     "the destination is in iCloud Drive, yet its files are not in iCloud: check that iCloud "
     "Drive is signed in and turned on"
@@ -176,6 +185,14 @@ class StatusFacts:
     #: Problems the installed agent itself raises: a pinned destination not the one judged,
     #: and launchd_agent's LWCR_CDHASH_REASON when launchd keys the agent's LWCR on a cdhash.
     agent_problems: tuple[str, ...] = ()
+    #: Whether the newest manifest is None only because its read ran out of time.
+    manifest_timed_out: bool = False
+    #: Whether git was too slow to name the checkout, so its files did (backup_checkout).
+    checkout_timed_out: bool = False
+    #: The late reads, by backup_status_time's names, that no time was left to start.
+    unchecked: "frozenset[str]" = frozenset()
+    #: Whether the destination was not listed in time, so nothing above says what is in it.
+    unlisted: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an aware ``now``, so no judgment ever compares it with a snapshot time."""
@@ -208,23 +225,27 @@ def gather_facts(
     home: Path,
     run: RunCmd,
     machine: str,
-    read_bounded: ReadBoundedFn = read_manifest_beneath_destination,
+    read_bounded: ReadBoundedFn = read_manifest_or_late,
 ) -> StatusFacts:
     """Read the ledger, the last run, and the newest complete snapshot's manifest and uploads.
 
     Raises ValueError, before reading anything, for an aware *now*. Raises LedgerError for a
     ledger this tool did not write, and StateReadError (a LedgerError) for a ledger or run
     record that exists but cannot be read. A manifest that is not read within
-    MANIFEST_READ_TIMEOUT_S, does not hash to the ledger, or does not parse is None; it never
-    raises. *home* is the home directory the configuration expands ``~`` against: iCloud
-    Drive's folder is found under it, never under the process's own home. *machine* is this
-    machine's identity, which tells its snapshot folders from other machines'.
+    MANIFEST_READ_TIMEOUT_S (``manifest_timed_out``), does not hash to the ledger, or does not
+    parse is None. *home* is the home the configuration expands ``~`` against, so where iCloud
+    Drive's folder is found. *machine* is this machine's identity, which tells its snapshot
+    folders from other machines'.
     """
     _require_naive(now)
-    in_drive = _in_icloud_drive(destination, home)
+    in_drive = in_icloud_drive(destination, home)
     ledger = _read_state(state, load_ledger)
     last_run = _read_state(state, read_last_run)
-    untracked, others = _untracked_snapshots(destination, ledger, machine)
+    listed_folders = call_bounded(
+        lambda: untracked_snapshots(destination, ledger, machine), LISTING_LIMIT_S
+    )
+    unlisted = listed_folders is None
+    untracked, others = listed_folders or ((), 0)
     listing = _Listing(untracked, machine, others)
     newest = newest_complete_entry(ledger)
     if newest is None:
@@ -239,14 +260,19 @@ def gather_facts(
             now,
             in_drive,
             *listing,
+            unlisted=unlisted,
         )
     folder = destination / newest.name
-    manifest = _trusted_manifest(
-        folder / MANIFEST_NAME, newest.manifest_sha256, read_bounded
-    )
+    late, manifest = False, None
+    try:
+        manifest = _trusted_manifest(
+            folder / MANIFEST_NAME, newest.manifest_sha256, read_bounded
+        )
+    except ReadTimedOut:
+        late = True
     listed = manifest.files if manifest is not None else ()
     paths = [folder / MANIFEST_NAME, *(folder / item.name for item in listed)]
-    upload = summarize_upload(read_upload_states(paths, run=run))
+    upload = read_upload(paths, run=run)
     return StatusFacts(
         agent,
         last_run,
@@ -258,11 +284,13 @@ def gather_facts(
         now,
         in_drive,
         *listing,
+        manifest_timed_out=late,
+        unlisted=unlisted,
     )
 
 
 def judge(facts: StatusFacts) -> Verdict:
-    """The verdict for *facts*: unjudged, every problem then every note, or healthy."""
+    """The verdict for *facts*: unjudged, problems, only late reads, or healthy; then notes."""
     if facts.agent == AGENT_ABSENT:
         # No plist, so no pin to compare: agent_problems is always empty here.
         return Verdict(EXIT_UNJUDGED, ("the launchd agent is not installed",))
@@ -276,11 +304,37 @@ def judge(facts: StatusFacts) -> Verdict:
         *_snapshot_problems(facts),
         *_identity_problems(facts),
     )
+    late = tuple(_late_reads(facts))
     notes = tuple(_notes(facts, facts.last_run))
     if problems:
-        return Verdict(EXIT_ATTENTION, problems + notes)
+        apart = (*_titled("Ran out of time", late), *_titled("Notes", notes))
+        return Verdict(EXIT_ATTENTION, problems + apart)
+    if late:
+        return Verdict(EXIT_TIMED_OUT, late + notes)
     healthy = f"healthy: newest complete snapshot {facts.newest_complete}"
     return Verdict(EXIT_HEALTHY, (healthy, *notes))
+
+
+def _titled(title: str, lines: tuple[str, ...]) -> tuple[str, ...]:
+    """*lines* under a heading, which ``agent_status`` reads as "no reason"; none for none."""
+    return (f"{title}:", *lines) if lines else ()
+
+
+def _late_reads(facts: StatusFacts) -> Iterator[str]:
+    """Each read that ran out of time, or never got any: no answer, good or bad."""
+    uploads = "the newest snapshot's upload state"
+    reads = (
+        # First of the reads, so it always had time to start.
+        (None, "git's answer about the checkout", facts.checkout_timed_out),
+        (READ_AGENT, "the launchd agent's state", facts.agent == AGENT_TIMED_OUT),
+        (READ_MANIFEST, _LATE_MANIFEST, facts.manifest_timed_out),
+        (READ_UPLOAD, uploads, facts.upload == UPLOAD_TIMED_OUT),
+    )
+    for name, what, late in reads:
+        if late:
+            never = name in facts.unchecked
+            why = "checked: the time ran out first" if never else "read in time"
+            yield f"{what} was not {why}"
 
 
 def _read_state(state: Path, reader: Callable[[Path], _Read]) -> _Read:
@@ -302,57 +356,6 @@ def _trusted_manifest(
     return parse_manifest(data)
 
 
-def _in_icloud_drive(destination: Path, home: Path) -> bool:
-    """Whether *destination* is iCloud Drive's folder under *home*, or lies beneath it.
-
-    Component by component, so a sibling whose name merely starts with the folder's is outside
-    it. Both sides are resolved by backup_config's one rule, then compared as APFS compares
-    names, ignoring case and Unicode normalization form: a resolved path keeps the spelling it
-    was given, and an NFD spelling of an NFC home names the same folder. A wrong "inside" can
-    only turn a note into a problem, which is the safe direction. Not covered, in the unsafe
-    direction: a destination spelled through a firmlink, such as ``/System/Volumes/Data/...``,
-    which resolving does not map back, reads as outside: a note where a problem was due. A
-    destination written as ``~/...`` never takes that form.
-    """
-    root = [apfs_name_key(part) for part in icloud_drive_root(home).parts]
-    parts = [apfs_name_key(part) for part in canonical_path(destination).parts]
-    return parts[: len(root)] == root
-
-
-def _untracked_snapshots(
-    destination: Path, ledger: Ledger, machine: str
-) -> "tuple[tuple[str, ...], int]":
-    """The snapshot folders under *destination* that *ledger* lacks, by whose they are.
-
-    The untracked ones, sorted: bare names and names carrying *machine*. Then how many carry
-    another machine's label, which are that machine's to track. Judged by ``lstat`` alone,
-    so a symlink is never a folder here and nothing is followed, and at most
-    UNTRACKED_SCAN_LIMIT entries are examined. A destination that cannot be listed gives
-    none: that is already a problem of its own, since the manifest and upload reads beneath
-    it fail too, and a note would only say it twice.
-    """
-    tracked = {entry.name for entry in ledger.entries}
-    found: list[str] = []
-    others = 0
-    try:
-        with os.scandir(destination) as listing:
-            for item in itertools.islice(listing, UNTRACKED_SCAN_LIMIT):
-                parts = split_snapshot_name(item.name)
-                if (
-                    item.name in tracked
-                    or parts is None
-                    or not item.is_dir(follow_symlinks=False)
-                ):
-                    continue
-                if parts.machine in (None, machine):
-                    found.append(item.name)
-                else:
-                    others += 1
-    except OSError:
-        return (), 0
-    return tuple(sorted(found)), others
-
-
 def _promoted(ledger: Ledger) -> list[LedgerEntry]:
     """The ledger's snapshots: promoted entries, never an incoming copy's leftover."""
     return [entry for entry in ledger.entries if entry.state == STATE_PROMOTED]
@@ -371,10 +374,12 @@ def _whole_hours(span: timedelta) -> int:
 
 def _run_problems(facts: StatusFacts, last: RunRecord) -> Iterator[str]:
     """What the agent's state and the last run record say is wrong."""
-    if facts.agent != AGENT_LOADED:
+    if facts.agent not in (AGENT_LOADED, AGENT_TIMED_OUT):
         yield f"the launchd agent's state could not be read ({facts.agent})"
     if last.outcome not in _UNREMARKABLE_OUTCOMES:
-        yield f"last run {last.outcome}: {last.detail}"
+        # When it finished names the run: the next one to fail alike is another failure.
+        detail = stdio_utf8.spell_unsafe(last.detail)
+        yield f"last run {last.outcome}, finished {last.finished}: {detail}"
     elif last.outcome == OUTCOME_SKIPPED:
         promoted = _promoted(facts.ledger)
         newest = max(promoted, key=lambda entry: entry.name) if promoted else None
@@ -407,20 +412,21 @@ def _snapshot_problems(facts: StatusFacts) -> Iterator[str]:
         return
     if age < _NO_TIME:
         yield (
-            f"the newest complete snapshot, {name}, is dated after now "
-            f"({facts.now.isoformat(timespec='minutes')}): the clock has been set back, "
-            "or the snapshot is from the future"
+            f"the newest complete snapshot, {name}, is dated after now: the clock has been "
+            "set back, or the snapshot is from the future"
         )
     if age >= STALE_AFTER:
         yield f"the newest complete snapshot, {name}, is {_whole_hours(age)} h old"
     manifest = facts.newest_manifest
-    if manifest is None:
+    if manifest is None and not facts.manifest_timed_out:
         yield (
             "the newest snapshot's manifest could not be read, or does not hash to "
             "the ledger"
         )
-    elif manifest.unclassified_ignored:
-        paths = ", ".join(manifest.unclassified_ignored)
+    elif manifest is not None and manifest.unclassified_ignored:
+        paths = ", ".join(
+            stdio_utf8.spell_unsafe(p) for p in manifest.unclassified_ignored
+        )
         yield f"unclassified ignored paths (add each to extras or regenerable): {paths}"
     if facts.upload not in _KNOWN_UPLOADS:
         yield f"the newest snapshot's upload state could not be read ({facts.upload})"
@@ -458,7 +464,7 @@ def listed_names(names: "Sequence[str]") -> str:
     """
     rest = len(names) - UNTRACKED_NAMED
     more = f" and {rest} more" if rest > 0 else ""
-    return ", ".join(names[:UNTRACKED_NAMED]) + more
+    return ", ".join(stdio_utf8.spell_unsafe(n) for n in names[:UNTRACKED_NAMED]) + more
 
 
 def _notes(facts: StatusFacts, last: RunRecord) -> Iterator[str]:
@@ -474,6 +480,8 @@ def _notes(facts: StatusFacts, last: RunRecord) -> Iterator[str]:
         yield f"upload pending, inside its {_whole_hours(UPLOAD_GRACE)} h grace"
     if facts.upload == UPLOAD_NOT_ICLOUD and not facts.in_icloud_drive:
         yield "the destination is not in iCloud Drive; the upload check does not apply"
+    if facts.unlisted:
+        yield "the destination was not listed in time, so untracked folders were not looked for"
     if facts.untracked:
         yield (
             "the ledger does not track these snapshot folders, so this tool never prunes "

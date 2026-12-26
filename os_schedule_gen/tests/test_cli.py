@@ -165,7 +165,7 @@ class WritesTests(CliTestCase):
 
 @unittest.skipIf(os.name == "nt", "POSIX permission bits and umask")
 class FileModeTests(CliTestCase):
-    """A written file's mode is 0644 less the process umask, never wider than it allows."""
+    """A written file's mode is 0600 less the process umask, never group- or world-readable."""
 
     def run_under_umask(self, mask: int) -> int:
         """Write the cron target under *mask*; return the file's permission bits."""
@@ -180,11 +180,11 @@ class FileModeTests(CliTestCase):
     def test_a_restrictive_umask_is_honored(self) -> None:
         self.assertEqual(self.run_under_umask(0o077), 0o600)
 
-    def test_the_usual_umask_gives_0644(self) -> None:
-        self.assertEqual(self.run_under_umask(0o022), 0o644)
+    def test_the_usual_umask_gives_0600(self) -> None:
+        self.assertEqual(self.run_under_umask(0o022), 0o600)
 
-    def test_a_group_umask_keeps_group_read(self) -> None:
-        self.assertEqual(self.run_under_umask(0o027), 0o640)
+    def test_a_group_umask_keeps_owner_only(self) -> None:
+        self.assertEqual(self.run_under_umask(0o027), 0o600)
 
 
 class ExistingDestinationTests(CliTestCase):
@@ -226,7 +226,7 @@ class WriteFailureTests(CliTestCase):
         with mock.patch.object(
             sched_cli.os, "replace", side_effect=OSError("disk full")
         ):
-            result = self.run_cli("--target", "cron")
+            result = self.run_cli("--target", "cron", "--force")
         self.assertEqual(result.code, 2)
         self.assertIn("could not write", result.err)
         self.assertIn("disk full", result.err)
@@ -236,11 +236,11 @@ class WriteFailureTests(CliTestCase):
     def test_a_temporary_already_gone_does_not_mask_the_error(self) -> None:
         # The swap fails after something removed the temporary: the cleanup must not
         # raise FileNotFoundError over the error that actually stopped the write.
-        def vanish_then_fail(source: str, _target: object) -> None:
-            os.unlink(source)
+        def vanish_then_fail(source: str, _target: object, **kwargs: object) -> None:
+            os.unlink(source, dir_fd=kwargs.get("src_dir_fd"))  # type: ignore[arg-type]
             raise OSError("disk full")
 
-        with mock.patch.object(sched_cli.os, "replace", side_effect=vanish_then_fail):
+        with mock.patch.object(sched_cli.os, "link", side_effect=vanish_then_fail):
             result = self.run_cli("--target", "cron")
         self.assertEqual(result.code, 2)
         self.assertIn("disk full", result.err)
@@ -314,7 +314,9 @@ class BadInputTests(CliTestCase):
         self.assert_refused(self.run_cli("--logon-type", "Password"), "--logon-type")
 
     def test_a_missing_required_option(self) -> None:
-        result = self.run_cli("--name", "job", base=False)
+        result = self.run_cli(
+            "--name", "job", "--output-dir", str(self.folder), base=False
+        )
         self.assertEqual(result.code, 2)
         self.assertIn("--program", result.err)
 

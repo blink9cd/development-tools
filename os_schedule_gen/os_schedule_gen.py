@@ -8,7 +8,8 @@ Scheduler XML, the systemd ``.service``/``.timer`` pair, the launchd plist bytes
 crontab line. Installing those artifacts is the caller's job, and deliberately stays
 there: the four generators are total functions of their arguments, which is what makes
 every platform's form testable from any one machine. The command line (:func:`main`)
-writes the chosen artifacts into a directory and installs nothing either; its parser is
+writes the chosen artifacts into a directory, prints them to stdout, or handles opt-in
+``--install`` / ``--uninstall`` (dry-run unless ``--apply`` is given); its parser is
 built here, and the rest of it lives in ``src/sched_cli.py``, loaded only when it runs.
 
 Whose defaults these are
@@ -95,8 +96,10 @@ from sched_task_xml import (  # noqa: F401 - re-exported
     AtLogon,
     DailyAt,
     RepeatEvery,
+    RestartPolicy,
     TaskTrigger,
     WeeklyAt,
+    refuse_cmd_injection,
     render_task_xml,
     trigger_for_schedule,
 )
@@ -121,6 +124,8 @@ from sched_escape import (  # noqa: F401 - re-exported
     systemd_line_value,
     systemd_quote,
     systemd_work_dir,
+    validate_launchd_inputs,
+    validated_environment,
     windows_quote,
     windows_word,
 )
@@ -199,6 +204,7 @@ def build_task_xml(
             working_directory=working_directory,
             execution_limit=execution_limit,
         )
+    refuse_cmd_injection(python, script, args)
     if working_directory is None and script is not None:
         # PureWindowsPath, not Path: each generator's output must be a function of its
         # target platform, never of the host it happens to run on. Plain `Path` is
@@ -262,6 +268,7 @@ def build_systemd_units(
     it the derived directory; an explicit *working_directory* is held to the same rules.
     *unit_basename* is refused outside ``[A-Za-z0-9._-]``, which no escape could widen,
     and *description* gets ``%`` doubled (systemd expands specifiers in it).
+    *environment* adds extra ``Environment=`` lines beside ``PATH``.
     """
     refuse_command_breaks(
         python,
@@ -357,6 +364,7 @@ def build_launchd_plist(
     *apps* names its app (none: no key). A bad *label*, or PATH in *environment*, raises ValueError.
     """
     refuse_bad_name(label, what="label")
+    validate_launchd_inputs(python, script, args, working_directory, log_paths)
     if working_directory is None and script is not None:
         working_directory = str(PurePosixPath(script).parent)
     if log_paths is None and state_dir is not None:
@@ -380,7 +388,7 @@ def build_launchd_plist(
     # An agent gets a minimal environment, not a login shell's. No escaping: plistlib owns
     # the serialization (a space, percent, or quote survives as is) and sorts the keys, so
     # the order set in here changes no byte.
-    if variables := launchd_environment(path_value, environment):
+    if variables := validated_environment(path_value, environment, refuse_dyld=True):
         plist["EnvironmentVariables"] = variables
     return plistlib.dumps(plist)
 
@@ -414,6 +422,7 @@ def build_cron_line(
     *script* None drops that word; each of *args* is bare or quoted by
     :func:`sched_escape.cron_word`. A *working_directory* is entered with a ``cd`` ahead
     of the command, so a directory that cannot be entered stops the job before it runs.
+    *environment* adds inline ``KEY="val"`` assignments beside ``PATH``.
     """
     refuse_command_breaks(
         python, script, args, path_value=path_value, working_directory=working_directory
@@ -452,12 +461,15 @@ def build_parser() -> "argparse.ArgumentParser":
     p.add_argument("--day", action="append", choices=DAYS, help=t["day"])
     p.add_argument("--every-hour", help=t["hourly"], **flag)  # type: ignore[arg-type]
     p.add_argument("--every-minutes", type=cli.interval_minutes, help=t["interval"])
-    p.add_argument("--program", required=True, metavar="PATH", help=t["program"])
+    p.add_argument("--program", metavar="PATH", help=t["program"])
     p.add_argument("--arg", action="append", metavar="WORD", help=t["arg"])
     p.add_argument("--env", action="append", metavar="KEY=VAL", help=t["env"])
     dest = p.add_mutually_exclusive_group(required=True)
     dest.add_argument("--output-dir", type=Path, metavar="DIR", help=t["out"])
     dest.add_argument("--stdout", help=t["stdout"], **flag)  # type: ignore[arg-type]
+    dest.add_argument("--install", help=t["install"], **flag)  # type: ignore[arg-type]
+    dest.add_argument("--uninstall", help=t["uninstall"], **flag)  # type: ignore[arg-type]
+    p.add_argument("--apply", help=t["apply"], **flag)  # type: ignore[arg-type]
     p.add_argument("--target", action="append", choices=cli.TARGETS, help=t["target"])
     p.add_argument("--force", help=t["force"], **flag)  # type: ignore[arg-type]
     p.add_argument("--description", help=t["description"])
@@ -465,12 +477,9 @@ def build_parser() -> "argparse.ArgumentParser":
     p.add_argument("--path-env", metavar="PATH", help=t["path"])
     p.add_argument("--log-dir", metavar="DIR", help=t["logs"])
     p.add_argument(
-        "--time-limit-minutes",
-        type=cli.positive_int,
-        metavar="MINUTES",
-        default=RUN_TIME_LIMIT_HOURS * 60,
-        help=t["limit"],
-    )
+        "--time-limit-minutes", type=cli.positive_int, metavar="MINUTES",
+        default=RUN_TIME_LIMIT_HOURS * 60, help=t["limit"],
+    )  # fmt: skip
     p.add_argument(
         "--logon-type", choices=LOGON_TYPES, default=LOGON_TYPES[0], help=t["logon"]
     )

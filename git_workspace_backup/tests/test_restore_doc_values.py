@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import _fixtures as fx  # noqa: F401 - installs the src/ bootstrap
 
+import backup_json as bj
 import backup_restore_doc as brd
 from backup_model import BundleEntry, FileEntry, Manifest, StashEntry, WorktreeHead
 
@@ -110,6 +111,12 @@ class ApfsNameTests(unittest.TestCase):
         for first, second, expected in cases:
             with self.subTest(first=first, second=second):
                 self.assertIs(brd.restore_targets_overlap(first, second), expected)
+
+    def test_sharp_s_and_double_s_collide_under_apfs_full_casefolding(self) -> None:
+        # Case-insensitive APFS uses full Unicode case folding (ß, ẞ, and ss collide).
+        self.assertEqual(bj.apfs_name_key("straße"), bj.apfs_name_key("strasse"))
+        self.assertEqual(bj.apfs_name_key("straẞe"), bj.apfs_name_key("strasse"))
+        self.assertTrue(brd.restore_targets_overlap("straße", "strasse"))
 
 
 if __name__ == "__main__":

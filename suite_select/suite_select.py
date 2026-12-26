@@ -31,7 +31,8 @@ the caller, so the module reads no global state.
 from __future__ import annotations
 
 import ast
-import fnmatch
+import re
+import stat
 import unittest
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -46,15 +47,10 @@ SELECT_ENV: Final = "PYTHON_GATE_SUITE_SELECT"
 #: The selection value that loads only the aggregator's own (guard) tests.
 GUARDS_ONLY: Final = ":guards:"
 
-#: The grouped files a task may select: the same names unittest's default discovery loads.
+#: The grouped files a task may select: a bare ``test_<ident>.py`` filename with ASCII
+#: word characters only, so no path separators, glob metacharacters, or odd characters pass.
 _SUITE_FILE_GLOB: Final = "test_*.py"
-
-#: Path separators of either platform: a selection is a bare name inside the suite dir.
-_SEPARATORS: Final = ("/", "\\")
-
-#: Characters unittest's discovery pattern reads as a glob. A name holding one would select
-#: more (or other) files than itself, so it is never a selection.
-_GLOB_METACHARACTERS: Final = ("*", "?", "[")
+_SUITE_FILENAME_RE: Final = re.compile(r"test_[A-Za-z0-9_]+\.py")
 
 #: The file whose presence makes a subdirectory a package that discovery recurses into.
 _PACKAGE_INIT: Final = "__init__.py"
@@ -97,19 +93,16 @@ def declares_split(aggregator_source: str) -> bool:
     """
     try:
         tree = ast.parse(aggregator_source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):
         # ValueError: a NUL byte in the source, which ast.parse rejects before tokenizing on
-        # some interpreters rather than as a SyntaxError.
+        # some interpreters rather than as a SyntaxError. RecursionError: pathological nesting.
         return False
     return any(_statement_declares(statement) for statement in tree.body)
 
 
 def _is_suite_filename(name: str) -> bool:
-    """True for a bare ``test_*.py`` name: no directory part and no glob metacharacter."""
-    forbidden = (*_SEPARATORS, *_GLOB_METACHARACTERS)
-    return not any(char in name for char in forbidden) and fnmatch.fnmatchcase(
-        name, _SUITE_FILE_GLOB
-    )
+    """True for a bare ``test_<ident>.py`` name: ASCII word characters only."""
+    return _SUITE_FILENAME_RE.fullmatch(name) is not None
 
 
 def task_selections(suite_filenames: Iterable[str]) -> list[str]:
@@ -142,18 +135,27 @@ def selection(environ: Mapping[str, str]) -> str | None:
     raise ValueError(msg)
 
 
+def _has_plain_init(directory: Path) -> bool:
+    """True when *directory* holds a regular (non-symlink) ``__init__.py``."""
+    try:
+        return stat.S_ISREG((directory / _PACKAGE_INIT).lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def package_subdirs(suite_dir: Path) -> list[str]:
     """List, sorted, the immediate subdirectories of ``suite_dir`` that are packages.
 
     Discovery recurses into a subdirectory holding an ``__init__.py``, but
     :func:`task_selections` names only top-level files, so a test file inside one would run in
     no split task. A caller splitting the suite refuses when this is non-empty. A plain data
-    directory (no ``__init__.py``) is not listed: discovery does not enter it.
+    directory (no ``__init__.py``) is not listed: discovery does not enter it. Symlinks
+    (either the subdirectory or its ``__init__.py``) are ignored via ``lstat``.
     """
     return sorted(
         entry.name
         for entry in suite_dir.iterdir()
-        if entry.is_dir() and (entry / _PACKAGE_INIT).is_file()
+        if stat.S_ISDIR(entry.lstat().st_mode) and _has_plain_init(entry)
     )
 
 
@@ -169,25 +171,41 @@ def fold_selected(
       unsplit behavior.
     - The guard value: ``standard_tests`` alone; the suite dir is not discovered at all.
     - A filename: a NEW suite holding only that file's tests; the guards are left out, since
-      the guard task runs them. A name that is not a file in ``suite_dir`` raises ValueError:
-      a typo or a lost file must be loud, never an empty green run.
+      the guard task runs them. A name that is not a regular (non-symlink) file in
+      ``suite_dir`` raises ValueError: a typo, symlink, or lost file must be loud, never an
+      empty green run.
+    - When a selection is set, any package subdirectory in ``suite_dir`` raises ValueError so
+      nested package tests are never silently skipped across split tasks.
 
     ``top_level_dir`` is the suite dir itself, so grouped modules load as top-level modules and
     need no ``__init__.py``.
     """
     chosen = selection(environ)
-    if chosen == GUARDS_ONLY:
-        return standard_tests
     if chosen is None:
         standard_tests.addTests(
             loader.discover(str(suite_dir), top_level_dir=str(suite_dir))
         )
         return standard_tests
+    packages = package_subdirs(suite_dir)
+    if packages:
+        msg = (
+            f"{SELECT_ENV}={chosen!r} cannot split {suite_dir!r}: "
+            f"package subdirectories would be skipped: {', '.join(packages)}"
+        )
+        raise ValueError(msg)
+    if chosen == GUARDS_ONLY:
+        return standard_tests
     # Exact names from the listing, never ``(suite_dir / chosen).is_file()``: on a
     # case-insensitive filesystem that finds ``test_PA.py`` for a ``test_pa.py``, and
     # discovery's case-sensitive pattern then loads nothing: a green run of zero tests.
-    if chosen not in {entry.name for entry in suite_dir.iterdir() if entry.is_file()}:
-        msg = f"{SELECT_ENV}={chosen!r} names no file in {suite_dir}"
+    # Use ``lstat`` + ``S_ISREG`` so symlinked test files outside ``suite_dir`` are refused.
+    plain_files = {
+        entry.name
+        for entry in suite_dir.iterdir()
+        if stat.S_ISREG(entry.lstat().st_mode)
+    }
+    if chosen not in plain_files:
+        msg = f"{SELECT_ENV}={chosen!r} names no file in {suite_dir!r}"
         raise ValueError(msg)
     return unittest.TestSuite(
         [loader.discover(str(suite_dir), pattern=chosen, top_level_dir=str(suite_dir))]

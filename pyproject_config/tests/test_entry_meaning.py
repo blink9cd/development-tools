@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pyproject_config as pc
 
@@ -35,6 +36,20 @@ class IsUnderTest(unittest.TestCase):
 
     def test_no_roots_excludes_nothing(self) -> None:
         self.assertFalse(pc.is_under(Path("/a"), []))
+
+    def test_unresolvable_path_returns_false_instead_of_raising(self) -> None:
+        """Symlink loops on Python < 3.13, OS errors, and NUL bytes must not crash."""
+        root = Path("/a").resolve()
+        self.assertFalse(pc.is_under(Path("/a/bad\x00name"), [root]))
+        for exc in (
+            RuntimeError("Symlink loop from '/a/loop'"),
+            OSError("permission denied"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(Path, "resolve", side_effect=exc),
+            ):
+                self.assertFalse(pc.is_under(Path("/a/loop"), [root]))
 
 
 class DeadPathsTest(unittest.TestCase):

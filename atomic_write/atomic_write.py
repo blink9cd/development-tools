@@ -64,7 +64,7 @@ import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Final, NamedTuple
+from typing import IO, Final, NamedTuple
 
 #: The mode a generated file is published with: readable by whatever serves
 #: the tree, writable only by the account that wrote it. `mkstemp` creates at
@@ -116,6 +116,13 @@ BeforeRename = Callable[[Path], bool]
 #: path at it in advance, and `O_EXCL` refuses any that somehow exists.
 _STAGING_NAME_BYTES = 8
 
+#: Maximum UTF-8 bytes kept from `target_name` in `staging_name`, leaving room
+#: for affixes under 255-byte (POSIX) and 255-UTF-16-unit (NTFS) limits.
+_MAX_STAGING_TARGET_BYTES = 128
+
+#: Permission bits masked onto preserved modes (rwx only; no setuid/setgid/sticky).
+_PERM_MASK = 0o777
+
 #: Windows' `FILE_ATTRIBUTE_REPARSE_POINT`, spelled out because `stat` names it
 #: only there. Set on a symbolic link, a junction, a mount point and every other
 #: reparse point: each is a path that can hand a reader some other file.
@@ -164,6 +171,14 @@ class NofollowRead(NamedTuple):
     status: os.stat_result
 
 
+def _bounded_target_name(target_name: str) -> str:
+    """Shorten `target_name` to fit `_MAX_STAGING_TARGET_BYTES` UTF-8 bytes."""
+    encoded = target_name.encode("utf-8")
+    if len(encoded) <= _MAX_STAGING_TARGET_BYTES:
+        return target_name
+    return encoded[:_MAX_STAGING_TARGET_BYTES].decode("utf-8", errors="ignore")
+
+
 def staging_name(target_name: str, token: str) -> str:
     """The name a staging file for `target_name` takes, with `token` as its random part.
 
@@ -174,20 +189,24 @@ def staging_name(target_name: str, token: str) -> str:
     matches every staging file this module makes, so respelling the name here
     moves every such pattern with it.
     """
-    return f".{target_name}.{token}{STAGING_SUFFIX}"
+    return f".{_bounded_target_name(target_name)}.{token}{STAGING_SUFFIX}"
 
 
 def _existing_mode(path: Path) -> int | None:
-    """The permission bits `path` already carries, or None when it is new.
+    """The 0o777 permission bits `path` carries, or None when absent/non-regular.
 
-    `FileNotFoundError` alone: any other reason a stat fails is a reason the
-    write is about to fail too, and belongs in the caller's `OSError` rather
-    than being read quietly as "this file is new".
+    Uses `lstat` so symlinks and reparse points are never followed; only
+    `FileNotFoundError` maps to None while any other `OSError` propagates.
     """
     try:
-        return stat.S_IMODE(path.stat().st_mode)
+        info = path.lstat()
     except FileNotFoundError:
         return None
+    if is_link_like(info.st_mode, getattr(info, "st_file_attributes", 0)) or not (
+        stat.S_ISREG(info.st_mode)
+    ):
+        return None
+    return stat.S_IMODE(info.st_mode) & _PERM_MASK
 
 
 def _stage(path: Path, creation_mode: int) -> tuple[int, Path]:
@@ -225,6 +244,25 @@ def _set_mode(descriptor: int, mode: int) -> None:
     os.fchmod(descriptor, mode)  # pragma: only-on posix
 
 
+def _write_staged(descriptor: int, data: bytes, mode: int | None) -> None:
+    """Write and fsync `data` to `descriptor`, always closing it even if `fdopen` fails."""
+    handle: IO[bytes] | None = None
+    try:
+        handle = os.fdopen(descriptor, "wb")
+        if mode is not None:
+            # On the descriptor, not the path: set before the write so no window
+            # exists in which finished bytes sit on disk under the wrong mode.
+            _set_mode(handle.fileno(), mode)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    finally:
+        if handle is not None:
+            handle.close()
+        else:
+            os.close(descriptor)
+
+
 def replace_bytes(
     path: Path,
     data: bytes,
@@ -243,7 +281,7 @@ def replace_bytes(
         replace; an exception it raises propagates. Either way the staging file
         is removed and `path` is left as it was.
     :returns: True when `path` was replaced, False when `before_rename` vetoed.
-    :raises OSError: If staging, writing or renaming fails. The staging file is
+    :raises OSError: If staging, writing, or renaming fails. The staging file is
         removed first, so a failure leaves the old contents and nothing else.
     """
     # Read before the staging file exists, so a target that vanishes mid-write
@@ -253,16 +291,7 @@ def replace_bytes(
         path, _NEW_FILE_MODE if wanted is None else _PRIVATE_MODE
     )
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            if wanted is not None:
-                # On the descriptor, not the path: a mode set afterward would
-                # leave a window in which the finished bytes are on disk under
-                # the wrong mode, and would race anything watching the
-                # directory. Set before the write for the same reason.
-                _set_mode(handle.fileno(), wanted)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        _write_staged(descriptor, data, wanted)
         # As late as the check can run: everything that finishes the staging
         # file is behind it, so the window a caller's re-check leaves open is
         # the rename alone, the narrowest it can be without a lock.
@@ -271,8 +300,7 @@ def replace_bytes(
             os.replace(staging, path)
     except BaseException:
         # BaseException, not Exception: a Ctrl-C between the write and the
-        # rename would otherwise strand the staging file, and the operator who
-        # interrupted the build is exactly the person who then finds it.
+        # rename would otherwise strand the staging file.
         staging.unlink(missing_ok=True)
         raise
     if vetoed:
@@ -280,37 +308,28 @@ def replace_bytes(
     return not vetoed
 
 
-def create_bytes(path: Path, data: bytes, *, mode: int = SERVED_MODE) -> None:
+def create_bytes(path: Path, data: bytes, *, mode: int | None = SERVED_MODE) -> None:
     """Create `path` holding `data`, whole, or refuse because something is there.
 
     The create-only twin of `replace_bytes`, for a file that must be made once and
-    never written over: the staging file is finished exactly as there, then hard
-    linked to `path`. A link refuses an existing name, so of two writers racing to
-    make the same file exactly one lands and the other gets `FileExistsError`. A
-    `before_rename` re-check could only narrow that race; the link closes it.
+    never written over: the staging file is finished and hard linked to `path`. A
+    link refuses an existing name, so of two writers racing to make the same file
+    exactly one lands and the other gets `FileExistsError`.
 
     :param path: The file to create. Its parent directory must exist.
     :param data: The whole contents.
-    :param mode: The mode the new file carries: `SERVED_MODE`, readable by anyone,
-        unless given, so a secret must pass `0o600`. No `PRESERVE`: nothing to keep.
+    :param mode: The mode the new file carries (`SERVED_MODE` by default; pass
+        `0o600` for secrets, or `PRESERVE` for the umask-filtered default).
     :raises FileExistsError: If anything is at `path`, a dangling symlink included.
         Nothing is followed and nothing at `path` is changed.
-    :raises OSError: If staging, writing or linking fails, including a filesystem
-        with no hard links (FAT, exFAT, some SMB shares). There is no fallback,
-        since a plain write could not refuse an existing file. When the link is
-        refused, the staging file is removed and `path` is left as it was. An
-        error or interrupt arriving after the link was made (removing the staging
-        name, say) still raises, with `path` already created whole; a caller that
-        must know which checks `path` itself.
+    :raises OSError: If staging, writing, or linking fails, including a filesystem
+        with no hard links (FAT, exFAT, some SMB shares).
     """
-    descriptor, staging = _stage(path, _PRIVATE_MODE)
+    descriptor, staging = _stage(
+        path, _NEW_FILE_MODE if mode is PRESERVE else _PRIVATE_MODE
+    )
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            # Before the write, for the reason `replace_bytes` gives.
-            _set_mode(handle.fileno(), mode)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        _write_staged(descriptor, data, mode)
         # A link never follows or replaces its destination: whatever is at `path`,
         # a symlink to nowhere included, makes this raise and stays as it was.
         os.link(staging, path)
@@ -327,7 +346,7 @@ def replace_text(
     mode: int | None = SERVED_MODE,
     before_rename: BeforeRename | None = None,
 ) -> bool:
-    """Replace `path` with `text`, encoded UTF-8 with LF line endings.
+    """Replace `path` with `text`, encoded UTF-8 without line-ending translation.
 
     Encoded here and written as bytes rather than opened in text mode, so the
     line endings are the ones given rather than the host's. Committed outputs in
@@ -369,15 +388,11 @@ def _refuse_unless_plain_file(path: Path, info: os.stat_result) -> None:
 def _refuse_unless_same_file(
     path: Path, checked: os.stat_result, opened: os.stat_result
 ) -> None:
-    """`ReadRefused` unless `opened`, the descriptor's `fstat`, is the file `checked`.
+    """`ReadRefused` unless `opened` (`fstat`) matches `checked` (`lstat`).
 
-    First, whether there is anything to compare: on a volume that reports no file
-    number every file "matches", so where the open could not refuse a link either
-    (no `O_NOFOLLOW`) nothing would catch one swapped in, and the read is refused.
-    The identity next: whatever the open reached, by a link the host followed or a
-    rename that landed in between, it is not the file that passed the check. The
-    type last, and not redundantly: a file system may hand a removed file's number
-    to the next thing created, and only the descriptor's own type shows a non-file.
+    Refuses when a volume reports file number 0 without `O_NOFOLLOW` (swap
+    undetectable), when `(st_dev, st_ino)` changed, or when `opened` is not a
+    regular file (file numbers can be reused after unlink).
     """
     if not _O_NOFOLLOW and not (checked.st_ino and opened.st_ino):
         raise ReadRefused(
@@ -390,15 +405,9 @@ def _refuse_unless_same_file(
 
 
 def _read_flags() -> int:
-    """What a careful read opens with, each flag where the host has it.
+    """Open flags for a careful read: non-blocking, no ctty, binary, no-follow.
 
-    `O_NONBLOCK`, so a named pipe swapped in after the check is opened at once and
-    then refused, never waited on for a writer. `O_NOCTTY`, so a terminal device
-    swapped in cannot become this process's controlling terminal before it is
-    refused. `O_BINARY`, because a Windows descriptor opened without it is in text
-    mode, where `os.read` turns each CRLF into a bare LF and stops at a Ctrl-Z.
-    Built at each open, not once at import, so a suite on any host can stand in
-    for another's flags.
+    Built per call so tests on any host can patch platform flags.
     """
     return (
         os.O_RDONLY
@@ -447,38 +456,19 @@ def _read_at_most(descriptor: int, limit: int) -> bytes:
 def read_bytes_nofollow(path: Path, *, max_bytes: int) -> NofollowRead:
     """Read `path` only from the regular file the path itself names, up to a cap.
 
-    For a file whose contents the caller is about to act on, in a folder something
-    else can write to. The path is checked with `lstat`, opened without following a
-    link where the host can promise that, and the open descriptor is checked again
-    with `fstat`, so the bytes returned come from a file with the checked file's
-    device and file numbers. Windows has no `O_NOFOLLOW`, so both checks run on
-    every host and do not depend on it.
-
-    Not covered, by design. Only the path's last component is protected: a parent
-    folder that is itself a link is followed, so the folder has to be one the
-    caller already trusts or has checked. And a regular file written in place of
-    the expected one before the check is read as given: this says where the bytes
-    came from, never that they are true; nor is another regular file that takes
-    over the checked file's device and file numbers told from it. Where a volume
-    reports file number zero (some Windows network and FAT volumes do) only the
-    device is compared: a host without `O_NOFOLLOW` refuses the read, and one
-    with it reads another regular file swapped in, as it would one forged in place.
+    Checks `lstat`, opens with `O_NOFOLLOW` where available, and verifies `fstat`
+    matches `(st_dev, st_ino)` and `S_ISREG`. Only the last component is checked
+    (parent-directory symlinks are followed).
 
     :param path: The file to read.
-    :param max_bytes: The largest file accepted, in bytes. At most one byte more
-        is ever read, so an endless or enormous file costs the cap, not its size.
-    :returns: The bytes, and the open descriptor's `os.fstat` (see `NofollowRead`).
-    :raises ValueError: If `max_bytes` is negative; nothing is touched.
-    :raises FileNotFoundError: If nothing is at `path`, at the check or the open.
-    :raises ReadRefused: If `path` is a symbolic link or reparse point, or not a
-        regular file; if a link was swapped in after the check (refused by the
-        open where the host has `O_NOFOLLOW`, with the host's error as the cause,
-        and by the identity check elsewhere); if the file opened is not the one
-        checked, where the volume reports file numbers, or is no longer a regular
-        file; if neither the open nor a
-        file number can rule a swap out; or if it holds more than `max_bytes`.
-    :raises OSError: If the check, the open or the read fails for a reason of the
-        host's own. The descriptor is closed on every path out, these included.
+    :param max_bytes: Maximum accepted bytes (reads at most `max_bytes + 1`).
+    :returns: The bytes and the open descriptor's `os.fstat` (`NofollowRead`).
+    :raises ValueError: If `max_bytes` is negative.
+    :raises FileNotFoundError: If nothing is at `path`, at the check or open.
+    :raises ReadRefused: If `path` is a link/reparse point, non-regular, swapped
+        between check and open, unverifiable without `O_NOFOLLOW`/inode, or over
+        `max_bytes`.
+    :raises OSError: Any other OS failure; descriptor is always closed.
     """
     if max_bytes < 0:
         raise ValueError(f"max_bytes must not be negative, got {max_bytes}")

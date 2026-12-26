@@ -39,3 +39,32 @@ def _checkable_actions(parser: argparse.ArgumentParser) -> list[argparse.Action]
     standard library.
     """
     return [action for action in parser._actions if action.dest not in UNCHECKED_DESTS]
+
+
+def build_epilog(companion_doc: str, logs_shown: object) -> str:
+    """The CLI's --help epilog, parameterized by its runtime companion doc and log path."""
+    return (
+        "Prerequisites: macOS; git on PATH; a .workspace-backup.toml at the primary checkout "
+        "root or a [tool.workspace_backup] table in the nearest pyproject.toml at or above it "
+        "(--mode init scaffolds .workspace-backup.toml), naming a destination whose parent "
+        "folder exists (for iCloud Drive: signed in, with Drive turned on); --mode verify with "
+        "--destination needs neither git nor that config. Without --repo, the repository "
+        "backed up is the checkout this script sits in. "
+        "Run order: (0) --mode init to scaffold .workspace-backup.toml; "
+        "(1) --mode run --dry-run prints the plan and writes nothing; (2) --mode "
+        "install loads the daily agent, its script in a primary checkout or, with --repo, "
+        "anywhere outside a linked worktree; loading it starts a run "
+        "unless today already has a complete snapshot; (3) --mode status, once that run has "
+        "finished; (4) before a restore, --mode verify --snapshot on the machine that took it. "
+        "Only a launchd-started run that takes a snapshot shows launchd can run the backup, "
+        "and one that fails says why in its error log under "
+        f"{logs_shown}. There is one agent per account: installing for another repository "
+        "replaces it. --mode uninstall removes the agent and keeps every snapshot and all "
+        "recorded state. Each option's help names the modes that use it; any other mode refuses "
+        "it rather than ignoring it. "
+        "Exit codes: 0 = done, as asked. 1 = needs attention: the run, status or verify "
+        "found a problem, which is printed. 2 = could not run or judge. 75 = status ran out "
+        "of time, and nothing else is wrong. "
+        f"{companion_doc}, beside this script, lists what each mode exits 1 and 2 for, and "
+        "every problem status reports."
+    )

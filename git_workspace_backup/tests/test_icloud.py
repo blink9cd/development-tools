@@ -23,6 +23,7 @@ import _fixtures as fx
 
 import backup_icloud as bi
 import backup_proc
+from backup_fs import ReadTimedOut
 from backup_proc import NOT_STARTED_RC, OSASCRIPT_TIMEOUT_S, TIMEOUT_RC
 
 
@@ -69,14 +70,20 @@ class ReadUploadStatesTests(unittest.TestCase):
         self.assertEqual(bi.read_upload_states([], run=runner), ())
         self.assertEqual(runner.calls, [])
 
-    def test_a_failed_timed_out_or_unstarted_osascript_is_unreadable(self) -> None:
+    def test_a_failed_or_unstarted_osascript_is_unreadable(self) -> None:
         # Whatever it printed: an answer from a run that did not exit 0 is never believed.
         uploaded = fx.upload_states_json((True, True))
-        for code in (1, TIMEOUT_RC, NOT_STARTED_RC):
+        for code in (1, NOT_STARTED_RC):
             with self.subTest(code=code):
                 route = fx.osascript_answering(code, uploaded)
                 runner = fx.FakeRunner({"osascript": route})
                 self.assertIsNone(bi.read_upload_states([Path("/opt/a")], run=runner))
+
+    def test_an_osascript_stopped_at_its_bound_raises_whatever_it_printed(self) -> None:
+        route = fx.osascript_answering(TIMEOUT_RC, fx.upload_states_json((True, True)))
+        runner = fx.FakeRunner({"osascript": route})
+        with self.assertRaises(ReadTimedOut):
+            bi.read_upload_states([Path("/opt/a")], run=runner)
 
 
 class ParseUploadStatesTests(unittest.TestCase):

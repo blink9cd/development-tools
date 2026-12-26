@@ -390,9 +390,12 @@ class GitOutputTests(unittest.TestCase):
         self.assertIsNone(result.entry)
         assert result.failure is not None
         self.assertEqual(result.failure.item, "w")
-        # Named for the directory mkdir could not make. A runner answering every git command
-        # would otherwise fail this bundle later ("bundle lacks refs") under the same item.
-        self.assertIn(str(blocker / "memory"), result.failure.reason)
+        # Named for the blocked path mkdir could not make (POSIX names snapshot/memory,
+        # while Windows WinError 183 names snapshot; OSError.__str__ uses repr(), which
+        # escapes backslashes on Windows). A runner answering every git command would
+        # otherwise fail this bundle later ("bundle lacks refs") under the same item.
+        self.assertIn(repr(str(blocker))[1:-1], result.failure.reason)
+        self.assertNotIn("bundle lacks refs", result.failure.reason)
 
     def test_a_worktree_listing_that_fails_or_names_no_worktree_raises(self) -> None:
         for code, out in (

@@ -80,6 +80,51 @@ class CreateBytesTest(Scratch):
         atomic_write.create_bytes(target, b"data\n", mode=0o664)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o664)
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not meaningful on NTFS")
+    def test_preserve_mode_follows_the_umask_on_create(self) -> None:
+        # H23: create_bytes supports PRESERVE so guarded_write can create exclusively
+        # with the caller's umask-filtered default mode.
+        for mask in (0o002, 0o077):
+            with self.subTest(umask=oct(mask)):
+                previous = os.umask(mask)
+                try:
+                    target = self.folder / f"preserved-{mask:03o}.txt"
+                    atomic_write.create_bytes(
+                        target, b"data\n", mode=atomic_write.PRESERVE
+                    )
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o666 & ~mask)
+                finally:
+                    os.umask(previous)
+
+    def test_create_bytes_closes_descriptor_when_fdopen_fails(self) -> None:
+        # If os.fdopen raises before taking ownership, close descriptor cleanly.
+        opened: list[int] = []
+        closed: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def tracking_open(path: Path, flags: int, mode: int = 0o777) -> int:
+            fd = real_open(path, flags, mode)
+            opened.append(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)
+
+        target = self.folder / "token"
+        with (
+            mock.patch.object(atomic_write.os, "open", tracking_open),
+            mock.patch.object(atomic_write.os, "close", tracking_close),
+            mock.patch.object(
+                atomic_write.os, "fdopen", side_effect=OSError("fdopen failed")
+            ),
+            self.assertRaises(OSError),
+        ):
+            atomic_write.create_bytes(target, b"data\n")
+        self.assertEqual(closed, opened)
+        self.assertEqual(self.leftovers(), [])
+
     def test_of_two_concurrent_writers_exactly_one_wins(self) -> None:
         for round_number in range(self.RACE_ROUNDS):
             with self.subTest(round=round_number):

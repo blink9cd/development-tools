@@ -8,6 +8,7 @@ route as the script's own checkout, so a linked worktree means its primary check
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from backup_config import (
@@ -18,7 +19,13 @@ from backup_config import (
     load_config,
 )
 from backup_proc import RunCmd, git_runner
-from backup_roots import Roots, RootsError, is_linked_worktree, resolve_roots
+from backup_roots import (
+    Roots,
+    RootsError,
+    is_linked_worktree,
+    resolve_roots,
+    roots_on_disk,
+)
 
 #: The option naming the repository to back up, as the CLI spells it.
 REPO_OPTION = "--repo"
@@ -26,6 +33,16 @@ REPO_OPTION = "--repo"
 
 class Refused(Exception):
     """This invocation cannot run as asked; the message is the one line printed."""
+
+    #: The exit code it ends with: could not run.
+    code = 2
+
+
+class CheckoutLate(Refused):
+    """Status alone: git was too slow to name the checkout, and its files do not either."""
+
+    #: backup_status's EXIT_TIMED_OUT: a busy machine, not a checkout that cannot be used.
+    code = 75
 
 
 def repo_start(raw: "str | None", *, default: Path, home: Path) -> Path:
@@ -66,19 +83,41 @@ def destination_override(raw: "str | None", home: Path) -> "Path | None":
     return canonical_path(expanded)
 
 
+def checkout_roots(start: Path, *, home: Path, run: RunCmd, named: bool) -> Roots:
+    """The primary checkout containing *start*; refuses a start outside any git checkout."""
+    try:
+        return resolve_roots(start, home=home, run_git=git_runner(run))
+    except RootsError as exc:
+        prefix = f"{REPO_OPTION} {start}: " if named else ""
+        raise Refused(f"{prefix}{exc}") from exc
+
+
 def checkout_and_config(
-    start: Path, *, home: Path, run: RunCmd, named: bool
+    start: Path,
+    *,
+    home: Path,
+    run: RunCmd,
+    named: bool,
+    git_late: Callable[[], bool] = lambda: False,
 ) -> tuple[Roots, BackupConfig]:
     """The primary checkout containing *start*, and its configuration as written.
 
     Refuses a start outside any git checkout and a missing or invalid configuration. *named*
     says *start* came from ``--repo``, so a refusal names the option that chose it.
+    *git_late* says, once git has failed, whether it only ran out of time: status passes one,
+    and then takes the checkout its files name, or raises CheckoutLate when they name none.
     """
     try:
-        roots = resolve_roots(start, home=home, run_git=git_runner(run))
-    except RootsError as exc:
-        prefix = f"{REPO_OPTION} {start}: " if named else ""
-        raise Refused(f"{prefix}{exc}") from exc
+        roots = checkout_roots(start, home=home, run=run, named=named)
+    except Refused as exc:
+        if not git_late():
+            raise
+        on_disk = roots_on_disk(start, home)
+        if on_disk is None:
+            raise CheckoutLate(
+                f"git was too slow to say which checkout {start} is in, so nothing was checked"
+            ) from exc
+        roots = on_disk
     try:
         config = load_config(roots.workspace, home=home)
     except ConfigError as exc:

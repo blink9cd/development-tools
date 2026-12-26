@@ -21,18 +21,32 @@ and this ``src/``'s siblings only.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 from collections.abc import Callable, Sequence
+from typing import cast
 
+import boundedrun_capture
 import boundedrun_cpu
 import boundedrun_memory
+import boundedrun_winjob
 from boundedrun_drain import (
+    KILL_GRACE_SECONDS,
     Clock,
     KillTreeFn,
     _communicate_bounded,
     _kill_and_reap,
     _Stream,
 )
+
+
+def _cleanup_uncontained(proc: subprocess.Popen[_Stream]) -> None:
+    """Close any open pipe streams on *proc* and reap it within ``KILL_GRACE_SECONDS``."""
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=KILL_GRACE_SECONDS)
 
 
 def drain_contained(
@@ -47,36 +61,69 @@ def drain_contained(
     contain: Callable[[subprocess.Popen[_Stream]], None],
     release: Callable[[int], None],
     cpu: boundedrun_cpu.CpuObserver | None = None,
+    win_watchdog: Callable[
+        [subprocess.Popen[_Stream]], boundedrun_winjob.WinJobMemoryWatchdog
+    ]
+    | None = None,
 ) -> tuple[_Stream, _Stream]:
     """*contain* the registered *proc*, drain it under the bound, and *release* it after.
 
     With a *memory* bound the drain runs under its watchdog, which starts only now, once the
     child is registered and contained, and stops when the drain ends. A *cpu* observer is
-    hooked onto the reap first, so whichever ending reaps the child records its CPU seconds
-    (``boundedrun_cpu``).
+    hooked onto the reap first, so whichever ending reaps the child records what it used
+    (``boundedrun_cpu``). A confined command's output is held only up to a limit
+    (``boundedrun_capture``).
     """
     boundedrun_cpu.observe_reap(proc, cpu)
+
+    limit = boundedrun_capture.output_limit(argv)
+    # It answers `communicate` as the Popen does, which is all the wait asks of it.
+    child = (
+        proc
+        if limit is None
+        else cast(
+            "subprocess.Popen[_Stream]",
+            boundedrun_capture.CappedChild(proc, argv, limit, kill_tree_fn),
+        )
+    )
 
     def drain() -> tuple[_Stream, _Stream]:
         """The time-bounded drain, the whole of it when no memory bound is set."""
         return _communicate_bounded(
-            proc, argv, timeout, kill_tree_fn, stdin_data, clock
+            child, argv, timeout, kill_tree_fn, stdin_data, clock
         )
 
     try:
-        contain(proc)
-        if memory is not None:  # pragma: only-on posix
-            return boundedrun_memory.drain_watched(
-                proc.pid,
-                argv,
-                memory.limit,
-                memory.reader,
-                kill_tree_fn,
-                drain,
-                lambda: _kill_and_reap(proc, kill_tree_fn),
-                unreaped=lambda: proc.returncode is None,
-                observer=memory.observer,
-            )
+        try:
+            contain(proc)
+        except OSError:
+            _cleanup_uncontained(proc)
+            raise
+        if memory is not None:
+            abandon = lambda: _kill_and_reap(child, kill_tree_fn)  # noqa: E731
+            if memory.reader is not None:  # pragma: only-on posix
+                return boundedrun_memory.drain_watched(
+                    proc.pid,
+                    argv,
+                    memory.limit,
+                    memory.reader,
+                    kill_tree_fn,
+                    drain,
+                    abandon,
+                    unreaped=lambda: proc.returncode is None,
+                    observer=memory.observer,
+                )
+            else:  # pragma: only-on win32
+                assert (
+                    win_watchdog is not None
+                )  # win32 memory_bound pairs with win_watchdog
+                return boundedrun_winjob.drain_winjob(
+                    lambda: win_watchdog(proc),
+                    argv,
+                    memory.limit,
+                    drain,
+                    abandon,
+                )
         return drain()
     finally:
         release(proc.pid)

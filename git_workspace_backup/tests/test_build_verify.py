@@ -8,16 +8,20 @@ and the interpreter is an obvious fake. Every repository is a fixture under a te
 
 from __future__ import annotations
 
+import hashlib
+import sys
 import tempfile
 import unittest
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import _fixtures as fx
 
 import backup_build as bld
+import backup_fs
 import backup_proc
 import backup_verify as bv
 from backup_model import FileEntry, WorktreeHead
@@ -205,6 +209,44 @@ class BuildTests(_Tree):
     def test_unreadable_memory_projects_are_failures_never_absences(self) -> None:
         projects = self.request.roots.claude_home / "projects"
         locked = fx.make_repo(projects / "-locked", name="memory").parent
+        if sys.platform == "win32":
+            # Windows chmod(0) does not deny directory reads; simulate EACCES at the OS seam.
+            real_stat = Path.stat
+            locked_git = locked / "memory" / ".git"
+
+            def deny_locked_stat(path: Path, *, follow_symlinks: bool = True) -> object:
+                if path == locked_git:
+                    raise PermissionError("fixture unreadable")
+                return real_stat(path, follow_symlinks=follow_symlinks)
+
+            def fail_locked_repo(
+                argv: Sequence[str], cwd: "Path | None", timeout: float
+            ) -> "tuple[int, str, str]":
+                if cwd == locked / "memory":
+                    return 1, "", "fixture failure: unreadable"
+                return backup_proc.run_cmd(argv, cwd, timeout)
+
+            with mock.patch.object(Path, "stat", deny_locked_stat):
+                runner = fx.FakeRunner(fx.MEMORY_OK, real=fail_locked_repo)
+                result = bld.build_snapshot(self.request, run=runner)
+            self.assertIn("memory:-locked", [f.item for f in result.failed])
+            self.assertEqual(
+                [b.name for b in result.bundles],
+                ["workspace.bundle", "memory/-fixture-proj.bundle"],
+            )
+            real_iterdir = Path.iterdir
+
+            def deny_projects_iterdir(path: Path) -> Iterator[Path]:
+                if path == projects:
+                    raise PermissionError("fixture unlisted")
+                return real_iterdir(path)
+
+            request = replace(self.request, staging=self.tmp / "staging-unlisted")
+            with mock.patch.object(Path, "iterdir", deny_projects_iterdir):
+                result = bld.build_snapshot(request, run=fx.FakeRunner(fx.MEMORY_OK))
+            self.assertIn("memory", [f.item for f in result.failed])
+            self.assertEqual([b.name for b in result.bundles], ["workspace.bundle"])
+            return
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o700)
         result = bld.build_snapshot(self.request, run=fx.FakeRunner(fx.MEMORY_OK))
@@ -304,6 +346,23 @@ class VerifyTests(_Tree):
             "unreadable", (bv.verify_archive(garbage, ()) or self.fail()).reason
         )
 
+    def test_verify_archive_streams_members_without_calling_read(self) -> None:
+        payload = b"0123456789abcdef" * (8 * 1024)  # 128 KiB, past a 64 KiB chunk
+        archive = self.tmp / "streamed.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("workspace/big.bin", payload)
+        members = (
+            FileEntry(
+                "workspace/big.bin", hashlib.sha256(payload).hexdigest(), len(payload)
+            ),
+        )
+        with mock.patch.object(
+            zipfile.ZipFile,
+            "read",
+            side_effect=AssertionError("must stream via open(), not read()"),
+        ):
+            self.assertIsNone(bv.verify_archive(archive, members))
+
     def test_a_crc_mismatch_is_reported_by_member(self) -> None:
         stored = self.tmp / "stored.zip"
         with zipfile.ZipFile(stored, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -368,6 +427,16 @@ class MemoryToolsDirTests(unittest.TestCase):
         (self.tmp / "utilities" / "memory_snapshot").mkdir(parents=True)
         script = self.script_at("tools", "git_workspace_backup")
         self.assertEqual(bld.memory_tools_dir(script), self.tmp / "tools")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-specific path separators")
+    def test_windows_open_regular_rejects_backslash_drive_and_ads(self) -> None:
+        root = self.tmp / "root"
+        root.mkdir()
+        (self.tmp / "escape.txt").write_bytes(b"secret")
+        for unsafe in ("..\\escape.txt", "C:\\escape.txt", "file:stream"):
+            with self.subTest(rel=unsafe):
+                with self.assertRaises(OSError):
+                    backup_fs.read_regular_file(root, unsafe)
 
 
 if __name__ == "__main__":

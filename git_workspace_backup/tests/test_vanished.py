@@ -62,11 +62,11 @@ class VanishedMemberTests(_ZipCase):
         read = bz.read_member
 
         def delete_then_read(
-            root: Path, rel: str, timeout: float
-        ) -> "tuple[bytes, os.stat_result] | None":
+            root: Path, rel: str, timeout: float, *, spool_dir: "Path | None" = None
+        ) -> "bz.StreamedMember | None":
             if rel.endswith("a.ndjson"):
                 (root / rel).unlink()
-            return read(root, rel, timeout)
+            return read(root, rel, timeout, spool_dir=spool_dir)
 
         with mock.patch.object(bz, "read_member", side_effect=delete_then_read):
             result = self.write()
@@ -171,8 +171,8 @@ class PresentFailureTests(_ZipCase):
         )
 
     def test_a_timeout_on_a_present_file_is_a_failure(self) -> None:
-        # The bounded reader answers None for a read that outlived its bound.
-        with mock.patch.object(bz, "read_bytes_bounded", return_value=None):
+        # The bounded reader raises ReadTimedOut for a read that outlived its bound.
+        with mock.patch.object(bz, "call_or_late", side_effect=bz.ReadTimedOut):
             result = self.write()
         self.assertEqual(result.vanished, ())
         self.assertEqual(len(result.failed), 3)
@@ -185,11 +185,11 @@ class VanishedRunTests(RunCase):
         read = bz.read_member
 
         def delete_then_read(
-            root: Path, rel: str, timeout: float
-        ) -> "tuple[bytes, os.stat_result] | None":
+            root: Path, rel: str, timeout: float, *, spool_dir: "Path | None" = None
+        ) -> "bz.StreamedMember | None":
             if rel == doomed:
                 (root / rel).unlink()
-            return read(root, rel, timeout)
+            return read(root, rel, timeout, spool_dir=spool_dir)
 
         with mock.patch.object(bz, "read_member", side_effect=delete_then_read):
             return self.run_backup(self.request())

@@ -18,7 +18,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Union
+from pathlib import PureWindowsPath
+import re
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 from xml.sax.saxutils import escape
 
 from sched_escape import refuse_xml_controls
@@ -37,6 +39,94 @@ LOGON_TYPES = ("S4U", "InteractiveToken")
 # most one day, past which a daily trigger is the right tool instead.
 _MIN_REPEAT_MINUTES = 1
 _MAX_REPEAT_MINUTES = 1440
+# Task Scheduler's Priority range: 0 is realtime, 10 idle; 7 (below normal) is its own
+# default and what every task rendered here carried before the keyword existed.
+_MIN_PRIORITY = 0
+_MAX_PRIORITY = 10
+DEFAULT_PRIORITY = 7
+# The schema's restartType bounds: Interval is PT1M..P31D (44640 minutes), and Count is
+# an xs:unsignedByte of at least 1.
+_MIN_RESTART_MINUTES = 1
+_MAX_RESTART_MINUTES = 31 * 24 * 60
+_MIN_RESTART_COUNT = 1
+_MAX_RESTART_COUNT = 255
+#: Valid ISO 8601 duration for Task Scheduler ``<ExecutionTimeLimit>`` (at least one field).
+_ISO8601_DURATION = re.compile(
+    r"^P(?:(?=\d|T)(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+S)?)?)$"
+)
+#: Task Scheduler environment-variable reference pattern (``%NAME%``).
+_TASK_PERCENT_REF = re.compile(r"%[^%]+%")
+#: Characters cmd.exe interprets as quote toggles or shell metacharacters.
+_CMD_UNSAFE_CHARS = re.compile(r'["&|><^%]')
+
+
+def is_cmd_target(program: str) -> bool:
+    """True when *program* resolves to ``cmd``/``cmd.exe``, ``%COMSPEC%``, or ``.bat``/``.cmd``."""
+    normalized = PureWindowsPath(program).name.split(":", 1)[0].rstrip(" .").lower()
+    return normalized in ("cmd", "cmd.exe", "%comspec%") or normalized.endswith(
+        (".bat", ".cmd")
+    )
+
+
+def refuse_cmd_injection(
+    program: str, script: Optional[str], args: Tuple[str, ...]
+) -> None:
+    """Refuse quotes or shell metacharacters in arguments for ``cmd.exe``/``.bat``/``.cmd``."""
+    if not is_cmd_target(program):
+        return
+    if script is not None and _CMD_UNSAFE_CHARS.search(script) is not None:
+        raise ValueError(
+            "script contains cmd.exe quotes or metacharacters, which cannot be "
+            f"safely passed to {program!r}: {script!r}"
+        )
+    for index, word in enumerate(args):
+        if _CMD_UNSAFE_CHARS.search(word) is not None:
+            raise ValueError(
+                f"args[{index}] contains cmd.exe quotes or metacharacters, which "
+                f"cannot be safely passed to {program!r}: {word!r}"
+            )
+
+
+def task_xml_warnings(
+    program: str, args: Sequence[str], working_directory: Optional[str]
+) -> "list[str]":
+    """Return Task Scheduler hazard warnings for ``cmd.exe``/``.bat``/``.cmd`` and ``%NAME%``."""
+    warnings: "list[str]" = []
+    if is_cmd_target(program):
+        warnings.append(
+            "warning: --program targets cmd.exe or a .bat/.cmd script; cmd.exe does not "
+            "parse CommandLineToArgvW quoting (delimiters like '=', ',', ';' split words)"
+        )
+    flagged = [
+        opt
+        for opt, val in [
+            ("--program", program),
+            ("--working-directory", working_directory),
+            *(("--arg", word) for word in args),
+        ]
+        if val is not None and _TASK_PERCENT_REF.search(val) is not None
+    ]
+    if flagged:
+        opts = ", ".join(dict.fromkeys(flagged))
+        warnings.append(
+            f"warning: task-xml {opts} contains a %NAME% pattern; "
+            "Task Scheduler expands environment references with no escape"
+        )
+    return warnings
+
+
+@dataclass(frozen=True)
+class RestartPolicy:
+    """Retry a task that could not start every *interval_minutes*, at most *count* times.
+
+    Task Scheduler does not restart a program that started and then failed or was ended.
+
+    *interval_minutes* must lie in 1..44640 and *count* in 1..255, the schema's
+    ``restartType`` bounds; ``render_task_xml`` refuses otherwise.
+    """
+
+    interval_minutes: int
+    count: int
 
 
 @dataclass(frozen=True)
@@ -122,6 +212,43 @@ def _validate(triggers: Sequence[TaskTrigger], logon_type: str) -> None:
             refuse_xml_controls(user_id=trigger.user_id)
 
 
+def _refuse_out_of_range(name: str, value: object, low: int, high: int) -> None:
+    """Raise ValueError unless *value* is a true int (not a bool) in *low*..*high*."""
+    if type(value) is not int or not (low <= value <= high):
+        raise ValueError(f"{name} must be an int in {low}..{high}, not {value!r}")
+
+
+def _validate_settings(priority: int, restart: "RestartPolicy | None") -> None:
+    """Raise ValueError for a priority or restart policy the schema would reject."""
+    _refuse_out_of_range("priority", priority, _MIN_PRIORITY, _MAX_PRIORITY)
+    if restart is not None:
+        _refuse_out_of_range(
+            "restart interval_minutes",
+            restart.interval_minutes,
+            _MIN_RESTART_MINUTES,
+            _MAX_RESTART_MINUTES,
+        )
+        _refuse_out_of_range(
+            "restart count", restart.count, _MIN_RESTART_COUNT, _MAX_RESTART_COUNT
+        )
+
+
+def _restart_xml(restart: "RestartPolicy | None") -> str:
+    """The ``RestartOnFailure`` element with its own leading newline, or "" for None.
+
+    It renders after ``Priority``, at the end of ``Settings``. The schema's
+    ``settingsType`` is an ``xs:all`` group, so its children may appear in any order;
+    appending keeps the existing elements, and so the default output, unchanged.
+    """
+    if restart is None:
+        return ""
+    return f"""
+    <RestartOnFailure>
+      <Interval>PT{restart.interval_minutes}M</Interval>
+      <Count>{restart.count}</Count>
+    </RestartOnFailure>"""
+
+
 def _trigger_xml(trigger: TaskTrigger) -> str:
     """One trigger element, indented to sit inside ``<Triggers>``."""
     if isinstance(trigger, WeeklyAt):
@@ -168,6 +295,8 @@ def render_task_xml(
     arguments: str,
     working_directory: "str | None",
     execution_limit: str,
+    priority: int = DEFAULT_PRIORITY,
+    restart_on_failure: "RestartPolicy | None" = None,
 ) -> str:
     """Render a Task Scheduler (schema 1.4) task, least privilege, as an XML string.
 
@@ -175,10 +304,14 @@ def render_task_xml(
     line, XML-escaped here with ``"`` as ``&quot;``; *execution_limit* an ISO 8601
     duration such as ``PT10M``. A *working_directory* of None omits the element, which
     Task Scheduler reads as its own default; an empty *arguments* omits that element too.
-    Triggers render in the order given. Raises ValueError for no triggers, an unknown
-    *logon_type*, or a repeat interval outside 1..1440.
+    Triggers render in the order given. *priority* is the process priority class, 0
+    (highest) to 10, defaulting to Task Scheduler's own 7; *restart_on_failure*, when
+    given, renders a ``RestartOnFailure`` policy, and None (the default) renders none.
+    Raises ValueError for no triggers, an unknown *logon_type*, a repeat interval
+    outside 1..1440, a priority outside 0..10, or a restart policy outside its bounds.
     """
     _validate(triggers, logon_type)
+    _validate_settings(priority, restart_on_failure)
     refuse_xml_controls(
         task_name=task_name,
         description=description,
@@ -187,6 +320,10 @@ def render_task_xml(
         working_directory=working_directory,
         execution_limit=execution_limit,
     )
+    if _ISO8601_DURATION.fullmatch(execution_limit) is None:
+        raise ValueError(
+            f"execution_limit must be an ISO 8601 duration, not {execution_limit!r}"
+        )
     trigger_block = "\n".join(_trigger_xml(trigger) for trigger in triggers)
     args = escape(arguments, {'"': "&quot;"})
     # Each optional element carries its own leading newline and indent, so leaving one
@@ -223,7 +360,7 @@ def render_task_xml(
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
     <ExecutionTimeLimit>{escape(execution_limit)}</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>{priority}</Priority>{_restart_xml(restart_on_failure)}
   </Settings>
   <Actions Context="Author">
     <Exec>

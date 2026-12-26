@@ -70,24 +70,19 @@ has actually been uploaded. Uncommitted changes are listed in the manifest, neve
 
 ### Setting it up
 
-Put the `[tool.workspace_backup]` table below in the root `pyproject.toml` of the repository
-you want backed up, and point the tool at that repository with `--repo`. Below,
-`~/your-repo` stands for its path, which must be absolute or start with `~/`; a linked
-worktree's path means its primary checkout. Run each command from the clone's root, with the
-venv active.
+Run `--mode init` against the repository you want backed up to scaffold a standalone
+`.workspace-backup.toml` at its root (or put a `[tool.workspace_backup]` table in its root
+`pyproject.toml`). Below, `~/your-repo` stands for its path, which must be absolute or start
+with `~/`; a linked worktree's path means its primary checkout. Run each command from the
+clone's root, with the venv active.
 
-Before the first install, list the checkout's gitignored paths, so that each one goes into
-`extras` (back it up) or `regenerable` (deliberately not):
-
-```bash
-git -C ~/your-repo status --porcelain --ignored=matching --untracked-files=normal
-```
-
-The lines starting `!!` are the ignored paths. The dry run does not list them, and status
-exits 1 listing any path in neither list, so a path you skip here first shows up as a status
-problem after the first run. Then:
+`--mode init` runs `git status --porcelain --ignored=matching` on your checkout, lets you
+classify each ignored path as `extras` (back it up), `regenerable` (deliberately not), or
+`skip`, prompts for the destination directory, and previews the resulting
+`.workspace-backup.toml` before writing (pass `--apply` to write non-interactively):
 
 ```bash
+python git_workspace_backup/git_workspace_backup.py --mode init --repo ~/your-repo
 python git_workspace_backup/git_workspace_backup.py --mode run --dry-run --repo ~/your-repo
 python git_workspace_backup/git_workspace_backup.py --mode install --repo ~/your-repo
 python git_workspace_backup/git_workspace_backup.py --mode status --repo ~/your-repo
@@ -161,9 +156,11 @@ track: check each, and keep or delete it by hand.
 
 ### Configuration
 
-The tool reads a `[tool.workspace_backup]` table from the nearest `pyproject.toml` at or above
-the root of the repository `--repo` names, and refuses an unknown key. A repository that is
-not a Python project needs a `pyproject.toml` at its root just to hold the table. The sample,
+The tool first looks for a standalone `.workspace-backup.toml` at the root of the repository
+`--repo` names (top-level keys, no `[tool.workspace_backup]` header required), and falls back
+to a `[tool.workspace_backup]` table in the nearest `pyproject.toml` at or above that root.
+Unknown keys are refused. Non-Python repositories can use `.workspace-backup.toml` directly
+without creating a `pyproject.toml`. The sample,
 [`git_workspace_backup/samples/sample-config.toml`](git_workspace_backup/samples/sample-config.toml):
 
 ```toml
@@ -174,7 +171,6 @@ extras = []
 regenerable = ["**/__pycache__"]
 claude_files = ["settings.json"]
 home_files = []
-memory_snapshot = false
 rearm_commands = [
   "python tools/example_hooks.py --install",
   "python <path to git_workspace_backup.py> --mode install --repo <path to your repo>",
@@ -190,7 +186,6 @@ setup_doc = "docs/EXAMPLE_SETUP.md"
 | `regenerable` | Gitignored paths deliberately not backed up. `status` reports any gitignored path in neither list, so each one is a decision. |
 | `claude_files` | Files under `~/.claude` to archive, under `claude/`. |
 | `home_files` | Files under your home folder to archive, under `home/`. |
-| `memory_snapshot` | Leave it `false`. On, each run first runs a `memory_snapshot` tool this repository does not ship. |
 | `rearm_commands` | The commands `RESTORE.md` lists for setting the restored checkout up again. Absent, it lists only this tool's install line, naming this clone's script and, with `--repo`, your repository, both where they were when the snapshot was taken. A listed set replaces that line, so include it, with `--repo`. |
 | `setup_doc` | Optional: a setup document in the checkout, as a relative path, that `RESTORE.md` points the restorer to. |
 
@@ -275,6 +270,7 @@ python bounded_run/test_bounded_run.py
 python help_formatter/test_help_formatter.py
 python launchd_agent/test_launchd_agent.py
 python live_pid_guard/test_live_pid_guard.py
+python nested_checkout/test_nested_checkout.py
 python pyproject_config/test_pyproject_config.py
 python os_schedule_gen/test_os_schedule_gen.py
 python run_lock/test_run_lock.py

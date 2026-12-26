@@ -11,14 +11,23 @@ Every file is in the case's own resolved temp dir, so no symlink above the root 
 
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
+import threading
 import unittest
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
+from unittest import mock
 
 import _fixtures as fx  # noqa: F401 - installs the src/ bootstrap
 
+import backup_fs as bfs
 import backup_zip as bz
+
+_T = TypeVar("_T")
 
 #: Reads in one batch: a leaked descriptor per read shows as this many more open.
 _READS = 20
@@ -62,6 +71,193 @@ class RegularReadTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     bz.read_regular_file(self.root, rel)
                 self.assertIsNone(bz.read_member(self.root, rel, _BOUND_S))
+
+
+class SpoolAndZip64Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        (self.root / "inside.txt").write_bytes(b"inside")
+        self.out = self.tmp / "staging" / "extras.zip"
+
+    def test_write_zip_spools_rolled_over_members_in_output_parent(self) -> None:
+        seen_dirs: "list[object]" = []
+        real_spool = tempfile.SpooledTemporaryFile
+
+        def spy_spool(
+            max_size: int = 0,
+            dir: "str | None" = None,
+        ) -> "tempfile.SpooledTemporaryFile[bytes]":
+            seen_dirs.append(dir)
+            return real_spool(max_size=max_size, dir=dir)
+
+        with mock.patch.object(tempfile, "SpooledTemporaryFile", side_effect=spy_spool):
+            result = bz.write_zip(
+                self.out, (bz.ZipSource("root", self.root, ("inside.txt",)),)
+            )
+        self.assertEqual(result.failed, ())
+        self.assertEqual(seen_dirs, [str(self.out.parent)])
+        self.assertEqual([p.name for p in self.out.parent.iterdir()], ["extras.zip"])
+
+    def test_read_member_timeout_cancels_stream_and_closes_spool(self) -> None:
+        created: "list[tempfile.SpooledTemporaryFile[bytes]]" = []
+        cancel_seen = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        real_spool = tempfile.SpooledTemporaryFile
+
+        def spy_spool(
+            max_size: int = 0,
+            dir: "str | None" = None,
+        ) -> "tempfile.SpooledTemporaryFile[bytes]":
+            spool = real_spool(max_size=max_size, dir=dir)
+            created.append(spool)
+            return spool
+
+        def slow_stream(
+            root: Path,
+            rel: str,
+            sink: object,
+            *,
+            chunk_bytes: int = bfs.STREAM_CHUNK_BYTES,
+            cancel: "threading.Event | None" = None,
+        ) -> "tuple[os.stat_result, str, int]":
+            try:
+                release.wait(5.0)
+                if cancel is not None and cancel.is_set():
+                    cancel_seen.set()
+                    raise OSError(errno.ECANCELED, "canceled")
+                return os.stat(root / rel), "0" * 64, 6
+            finally:
+                finished.set()
+
+        with (
+            mock.patch.object(tempfile, "SpooledTemporaryFile", side_effect=spy_spool),
+            mock.patch.object(bz, "stream_regular_file", side_effect=slow_stream),
+        ):
+            try:
+                self.assertIsNone(bz.read_member(self.root, "inside.txt", 0.05))
+            finally:
+                release.set()
+                finished.wait(5.0)
+        self.assertTrue(cancel_seen.is_set())
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+
+    def test_read_member_closes_spool_when_stream_finishes_after_timeout(self) -> None:
+        created: "list[tempfile.SpooledTemporaryFile[bytes]]" = []
+        release = threading.Event()
+        finished = threading.Event()
+        real_spool = tempfile.SpooledTemporaryFile
+
+        def spy_spool(
+            max_size: int = 0,
+            dir: "str | None" = None,
+        ) -> "tempfile.SpooledTemporaryFile[bytes]":
+            spool = real_spool(max_size=max_size, dir=dir)
+            created.append(spool)
+            return spool
+
+        def ignoring_cancel_stream(
+            root: Path,
+            rel: str,
+            sink: object,
+            *,
+            chunk_bytes: int = bfs.STREAM_CHUNK_BYTES,
+            cancel: "threading.Event | None" = None,
+        ) -> "tuple[os.stat_result, str, int]":
+            try:
+                release.wait(5.0)
+                return os.stat(root / rel), "0" * 64, 6
+            finally:
+                finished.set()
+
+        with (
+            mock.patch.object(tempfile, "SpooledTemporaryFile", side_effect=spy_spool),
+            mock.patch.object(
+                bz, "stream_regular_file", side_effect=ignoring_cancel_stream
+            ),
+        ):
+            try:
+                self.assertIsNone(bz.read_member(self.root, "inside.txt", 0.05))
+            finally:
+                release.set()
+                finished.wait(5.0)
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+
+    def test_read_member_closes_handed_off_spool_on_late_timeout_race(self) -> None:
+        created: "list[tempfile.SpooledTemporaryFile[bytes]]" = []
+        real_spool = tempfile.SpooledTemporaryFile
+
+        def spy_spool(
+            max_size: int = 0,
+            dir: "str | None" = None,
+        ) -> "tempfile.SpooledTemporaryFile[bytes]":
+            spool = real_spool(max_size=max_size, dir=dir)
+            created.append(spool)
+            return spool
+
+        def stream_then_timeout(call: Callable[[], _T], _timeout: float) -> "_T | None":
+            call()
+            raise bfs.ReadTimedOut
+
+        with (
+            mock.patch.object(tempfile, "SpooledTemporaryFile", side_effect=spy_spool),
+            mock.patch.object(
+                bz,
+                "stream_regular_file",
+                return_value=(os.stat(self.root / "inside.txt"), "0" * 64, 6),
+            ),
+            mock.patch.object(bz, "call_or_late", side_effect=stream_then_timeout),
+        ):
+            self.assertIsNone(bz.read_member(self.root, "inside.txt", 0.05))
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+
+    def test_stream_regular_file_stops_between_chunks_when_canceled(self) -> None:
+        (self.root / "multi.bin").write_bytes(b"abcdefghijkl")
+        cancel = threading.Event()
+        chunks: list[bytes] = []
+
+        class _CancelingSink:
+            def write(self, data: bytes, /) -> int:
+                chunks.append(data)
+                cancel.set()
+                return len(data)
+
+        with self.assertRaises(OSError) as caught:
+            bfs.stream_regular_file(
+                self.root,
+                "multi.bin",
+                _CancelingSink(),
+                chunk_bytes=4,
+                cancel=cancel,
+            )
+        self.assertEqual(caught.exception.errno, errno.ECANCELED)
+        self.assertEqual(chunks, [b"abcd"])
+
+    def test_zip64_margin_covers_incompressible_deflate_overhead(self) -> None:
+        # Just below ZIP64_LIMIT, incompressible stored blocks add ~5 bytes per 65,535 bytes.
+        near_limit = zipfile.ZIP64_LIMIT - 1024
+        self.assertTrue(bz._needs_zip64(near_limit))
+        self.assertFalse(bz._needs_zip64(1024))
+
+    def test_excluded_matches_nfc_and_nfd_equivalently(self) -> None:
+        (self.root / "caf\u00e9.txt").write_bytes(b"secret")
+        result = bz.write_zip(
+            self.out,
+            (
+                bz.ZipSource(
+                    "root",
+                    self.root,
+                    ("*.txt",),
+                    excluded=frozenset({"cafe\u0301.txt"}),
+                ),
+            ),
+        )
+        self.assertEqual([m.name for m in result.members], ["root/inside.txt"])
 
 
 if __name__ == "__main__":

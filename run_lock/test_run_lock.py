@@ -32,7 +32,9 @@ from _run_lock_cases import TempDirCase, load_as_windows  # noqa: E402 - in test
 #: discovery against itself and pass for an empty suite.
 _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_private_refusals.py": 14,
-    "test_private_symlink.py": 12,
+    "test_private_symlink.py": 10,
+    # Off Windows the file holds one test, which says that its names are absent there.
+    "test_private_windows.py": 11 if sys.platform == "win32" else 1,
 }
 
 #: Upper bound on waiting for the live holder. A safety net for a loaded machine; the child
@@ -127,6 +129,25 @@ class AcquireTests(TempDirCase):
                     run_lock.acquire(self.lock_path)
         self.assertIs(caught.exception, failure)
         self.assertEqual(len(closed), 1, "a failed attempt must hold nothing open")
+
+    def test_a_keyboard_interrupt_during_acquire_closes_the_descriptor(self) -> None:
+        # BaseException (not just OSError) must close fd before propagating.
+        closed: list[int] = []
+        with (
+            mock.patch.object(run_lock, "_try_lock", side_effect=KeyboardInterrupt),
+            mock.patch.object(
+                run_lock.os, "close", side_effect=_close_recorder(closed)
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            run_lock.acquire(self.lock_path)
+        self.assertEqual(len(closed), 1, "an interrupted acquire must close its fd")
+
+    @unittest.skipIf(sys.platform == "win32", "O_NONBLOCK/O_NOCTTY are POSIX flags")
+    def test_open_lock_includes_nonblock_and_noctty_on_posix(self) -> None:
+        # L24: prevent blocking on a planted FIFO or acquiring a controlling terminal.
+        self.assertTrue(run_lock._OPEN_LOCK & getattr(os, "O_NONBLOCK", 0))
+        self.assertTrue(run_lock._OPEN_LOCK & getattr(os, "O_NOCTTY", 0))
 
     def test_a_refused_acquire_closes_its_descriptor(self) -> None:
         """Contention is the common refusal: a launch that meets a running holder takes it."""

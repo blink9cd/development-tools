@@ -122,8 +122,8 @@ the link's own `OSError` surfaces, the staging file is removed, and nothing is
 written. Once the link is made, though, the file is there whole: an error or an
 interrupt after that point (removing the staging name, say) still raises, so a
 caller that must know whether the file was created checks for it. The `mode`
-keyword takes a number only; `PRESERVE` has nothing to keep on a file this call
-may create.
+keyword takes a numeric mode (defaulting to `SERVED_MODE`) or `PRESERVE` for
+the umask-filtered default a plain open gives a new file.
 
 The directory entry is not fsynced, here or in `replace_bytes`: a crash just
 after the call can lose the new name, though never expose a half-written file

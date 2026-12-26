@@ -33,6 +33,7 @@ from _status_case import (
 import backup_config as bc
 import backup_icloud as bi
 import backup_status as bs
+import backup_untracked
 from backup_fs import sha256_bytes
 from backup_ledger import (
     LAST_RUN_NAME,
@@ -283,7 +284,9 @@ class GatherTests(unittest.TestCase):
         for name in names:
             (self.destination / name).mkdir(parents=True)
         with self.subTest("bounded"):
-            with mock.patch.object(bs, "UNTRACKED_SCAN_LIMIT", len(names) - 1):
+            with mock.patch.object(
+                backup_untracked, "UNTRACKED_SCAN_LIMIT", len(names) - 1
+            ):
                 facts = self.gather(runner_answering(all_uploaded))
             self.assertEqual(len(facts.untracked), len(names) - 1)
         with self.subTest("unreadable"):

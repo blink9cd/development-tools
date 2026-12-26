@@ -51,11 +51,23 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import NamedTuple
 
+
+def _resolve_ps_bin() -> str:
+    """Pin an absolute system ``ps`` binary when present, else fall back to ``"ps"``."""
+    for candidate in ("/bin/ps", "/usr/bin/ps"):
+        if os.path.isfile(candidate):
+            return candidate
+    return "ps"
+
+
 #: The process-table snapshot: one row per process, the trailing ``=`` suppressing each header.
 #: ``-A`` and these four keywords are understood by BSD/macOS ``ps`` and procps alike; a ``ps``
 #: that refuses them (BusyBox, say) fails the snapshot, and the kill falls back to the root group.
-_PS_BIN = "/bin/ps" if sys.platform == "darwin" else "ps"
+_PS_BIN = _resolve_ps_bin()
 _PS_ARGV = (_PS_BIN, "-A", "-o", "pid=,ppid=,pgid=,stat=")
+
+#: Maximum ASCII digits accepted for a pid/ppid/pgid field (fits 32-bit int and avoids huge ints).
+_MAX_PID_DIGITS = 10
 
 #: Fields per ``_PS_ARGV`` row.
 _PS_FIELDS = 4
@@ -108,16 +120,17 @@ def parse_process_table(text: str) -> tuple[ProcessRow, ...]:
     cannot read is one it would not know how to signal anyway.
     """
     rows: list[ProcessRow] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         fields = line.split()
         if len(fields) != _PS_FIELDS:
             continue
-        try:
-            pid, ppid, pgid = (int(field) for field in fields[:3])
-        except ValueError:
+        if not all(
+            field.isascii() and field.isdigit() and len(field) <= _MAX_PID_DIGITS
+            for field in fields[:3]
+        ):
             continue
-        if min(pid, ppid, pgid) >= 0:
-            rows.append(ProcessRow(pid, ppid, pgid, fields[3]))
+        pid, ppid, pgid = (int(field) for field in fields[:3])
+        rows.append(ProcessRow(pid, ppid, pgid, fields[3]))
     return tuple(rows)
 
 

@@ -27,18 +27,20 @@ SAMPLES: "dict[str, list[str]]" = {
     "dry_run": ["--dry-run"],
     "repo": ["--repo", "/opt/fixture-repo"],
     "snapshot": ["--snapshot", "/opt/fixture-dest/2026-09-14T060000"],
+    "apply": ["--apply"],
 }
 #: Each row's command line, and the options it refuses. ``--dry-run`` is not refusable for
 #: ``run``: giving it selects the dry-run row instead.
 REFUSED: "dict[tuple[str, ...], frozenset[str]]" = {
-    ("run",): frozenset({"time", "snapshot"}),
-    ("run", "--dry-run"): frozenset({"if_due", "time", "snapshot"}),
-    ("status",): frozenset({"if_due", "time", "dry_run", "snapshot"}),
-    ("install",): frozenset({"if_due", "keep", "snapshot"}),
+    ("run",): frozenset({"time", "snapshot", "apply"}),
+    ("run", "--dry-run"): frozenset({"if_due", "time", "snapshot", "apply"}),
+    ("status",): frozenset({"if_due", "time", "dry_run", "snapshot", "apply"}),
+    ("install",): frozenset({"if_due", "keep", "snapshot", "apply"}),
     ("uninstall",): frozenset(
-        {"if_due", "time", "keep", "destination", "dry_run", "snapshot"}
+        {"if_due", "time", "keep", "destination", "dry_run", "snapshot", "apply"}
     ),
-    ("verify",): frozenset({"if_due", "time", "keep", "dry_run", "repo"}),
+    ("verify",): frozenset({"if_due", "time", "keep", "dry_run", "repo", "apply"}),
+    ("init",): frozenset({"if_due", "time", "keep", "snapshot"}),
 }
 #: Options whose presence changes the row rather than being accepted within it.
 ROW_SELECTORS: "dict[tuple[str, ...], frozenset[str]]" = {

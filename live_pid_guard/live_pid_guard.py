@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -49,13 +50,16 @@ _CHILD_PID_FILE_NAME = "child.pid"
 _GRANDCHILD_PID_FILE_NAME = "grandchild.pid"
 
 #: What cleanup tolerates: no record or a partial one (the call failed before the child ran),
-#: and a process already gone (ESRCH on POSIX, ERROR_INVALID_PARAMETER on Windows).
-_NOTHING_TO_KILL = (ValueError, OSError)
+#: an out-of-range pid, and a process already gone (ESRCH on POSIX, ERROR_INVALID_PARAMETER on Windows).
+_NOTHING_TO_KILL = (ValueError, OSError, OverflowError)
 
-#: The lowest pid a fixture can record. ``os.kill`` reads 0 as the caller's own process group
-#: and a negative pid as a whole group, and 1 is init/launchd, so a record below this names no
-#: process the suite started: ``int(" 0\n")`` parses, and would have signaled the runner itself.
+#: The lowest and highest pid a fixture can record. ``os.kill`` reads 0 as the caller's own
+#: process group and a negative pid as a whole group, and 1 is init/launchd, so a record below
+#: this names no process the suite started: ``int(" 0\n")`` parses, and would have signaled the
+#: runner itself. Capping at 32-bit signed max also prevents OverflowError in OS kill APIs.
 _MIN_RECORDED_PID = 2
+_MAX_RECORDED_PID = 2_147_483_647
+_ASCII_PID_RE = re.compile(r"-?[0-9]{1,10}")
 
 
 def is_running(pid: int) -> bool:
@@ -113,15 +117,31 @@ def _is_running_on_posix(pid: int) -> bool:  # pragma: only-on posix
     """``kill(pid, 0)``: delivers nothing, and fails once no such process exists.
 
     A child of this process that has exited but awaits its reap counts as gone, though the
-    kernel still holds its pid (:func:`_exited_awaiting_reap`).
+    kernel still holds its pid (:func:`_exited_awaiting_reap`). ``PermissionError`` (EPERM)
+    means a process with *pid* exists under another UID, so it is running.
     """
     if _exited_awaiting_reap(pid):
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
+    except PermissionError:
+        return True
     return True
+
+
+def _all_gone_within(pids: list[int], deadline_seconds: float) -> list[bool]:
+    """Poll every pid in *pids* concurrently under one shared deadline."""
+    gone = [False] * len(pids)
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        for idx, pid in enumerate(pids):
+            if not gone[idx] and not is_running(pid):
+                gone[idx] = True
+        if all(gone) or time.monotonic() >= deadline:
+            return gone
+        time.sleep(_REAP_POLL_SECONDS)
 
 
 def gone_within(pid: int, deadline_seconds: float) -> bool:
@@ -131,13 +151,21 @@ def gone_within(pid: int, deadline_seconds: float) -> bool:
         if not is_running(pid):
             return True
         time.sleep(_REAP_POLL_SECONDS)
-    return False
+    return not is_running(pid)
+
+
+def _parse_pid_text(text: str) -> int:
+    """Parse an ASCII integer pid from *text*, raising ValueError on non-ASCII or huge text."""
+    stripped = text.strip()
+    if not _ASCII_PID_RE.fullmatch(stripped):
+        raise ValueError(f"not an ASCII integer pid: {stripped!r}")
+    return int(stripped)
 
 
 def _read_recorded_pid(pid_file: Path) -> int:
-    """The pid in *pid_file*; ValueError when it does not parse or is below 2."""
-    pid = int(pid_file.read_text(encoding="utf-8"))
-    if pid < _MIN_RECORDED_PID:
+    """The pid in *pid_file*; ValueError when it does not parse or is out of range."""
+    pid = _parse_pid_text(pid_file.read_text(encoding="utf-8"))
+    if pid < _MIN_RECORDED_PID or pid > _MAX_RECORDED_PID:
         raise ValueError(f"{pid} is not a pid a fixture records")
     return pid
 
@@ -147,21 +175,39 @@ def require_recorded_pid(pid_file: Path) -> int:
 
     The file is missing, or only partly written, when the bound expired before the child got as
     far as starting its grandchild: a machine too loaded for the test's timing. That is reported
-    as the finding it is, rather than as a FileNotFoundError traceback. A record below 2 is
-    refused the same way, as one no fixture writes, so the caller never probes or signals it.
+    as the finding it is, rather than as a FileNotFoundError traceback. A record outside the
+    valid pid range is refused the same way so the caller never probes or signals it.
     """
     try:
-        pid = int(pid_file.read_text(encoding="utf-8"))
+        pid = _parse_pid_text(pid_file.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         raise AssertionError(
             "child did not start the grandchild before the bound "
             f"(no pid recorded in {pid_file.name})"
         ) from None
-    if pid < _MIN_RECORDED_PID:
+    if pid < _MIN_RECORDED_PID or pid > _MAX_RECORDED_PID:
         raise AssertionError(
             f"{pid} is not a pid a fixture records (read from {pid_file.name})"
         )
     return pid
+
+
+def _parse_proc_stat_start(text: str) -> str | None:
+    """Extract the start-time token (field 22) from Linux ``/proc/<pid>/stat`` text."""
+    end_comm = text.rfind(")")
+    if end_comm < 0:
+        return None
+    fields = text[end_comm + 1 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _process_start_time(pid: int) -> str | None:
+    """Portable best-effort start-time token from Linux ``/proc``, or None elsewhere."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return _parse_proc_stat_start(raw)
 
 
 def seen_gone(pid_file: Path) -> bool:
@@ -172,18 +218,25 @@ def seen_gone(pid_file: Path) -> bool:
     return gone_within(require_recorded_pid(pid_file), REAP_DEADLINE_SECONDS)
 
 
-def kill_unless_seen_gone(pid_file: Path, *, seen_gone: bool) -> None:
+def kill_unless_seen_gone(
+    pid_file: Path, *, seen_gone: bool, expected_start: str | None = None
+) -> None:
     """Kill the process recorded in *pid_file* unless it was already seen gone.
 
     SIGKILL on POSIX rather than SIGTERM, because a survivor can inherit an ignored SIGTERM from
     whatever launched the suite. On Windows ``os.kill`` with SIGTERM is ``TerminateProcess``,
-    which nothing ignores. A record below 2 is skipped like an unreadable one: it names no
-    process the suite started, and 0 would signal the runner's own group.
+    which nothing ignores. A record outside the valid pid range is skipped like an unreadable
+    one. When *expected_start* is given and the current process reports a different start time,
+    the pid was reused and is left alone.
     """
     if seen_gone:
         return
     with contextlib.suppress(*_NOTHING_TO_KILL):
         pid = _read_recorded_pid(pid_file)
+        if expected_start is not None:
+            current_start = _process_start_time(pid)
+            if current_start is not None and current_start != expected_start:
+                return
         if sys.platform == "win32":
             os.kill(pid, signal.SIGTERM)  # pragma: only-on win32
         else:  # pragma: only-on posix
@@ -199,21 +252,35 @@ class FixturePids:
     child_gone: bool = False
     grandchild_gone: bool = False
     probed: bool = False
+    _child_start: str | None = None
+    _grandchild_start: str | None = None
 
     def probe_exits(self) -> None:
-        """Poll both recorded pids for their exit; call it before any assertion.
+        """Poll both recorded pids concurrently under one deadline; call before any assertion.
 
-        Raises AssertionError when a pid was never recorded. The child is probed first, so a
-        failure there leaves the grandchild not-seen-gone, and cleanup still kills it.
+        Raises AssertionError when a pid was never recorded.
         """
         self.probed = True
-        self.child_gone = seen_gone(self.child)
-        self.grandchild_gone = seen_gone(self.grandchild)
+        child_pid = require_recorded_pid(self.child)
+        grandchild_pid = require_recorded_pid(self.grandchild)
+        self.child_gone, self.grandchild_gone = _all_gone_within(
+            [child_pid, grandchild_pid], REAP_DEADLINE_SECONDS
+        )
+        if not self.child_gone:
+            self._child_start = _process_start_time(child_pid)
+        if not self.grandchild_gone:
+            self._grandchild_start = _process_start_time(grandchild_pid)
 
     def kill_survivors(self) -> None:
         """Kill each recorded process that was not seen gone."""
-        kill_unless_seen_gone(self.child, seen_gone=self.child_gone)
-        kill_unless_seen_gone(self.grandchild, seen_gone=self.grandchild_gone)
+        kill_unless_seen_gone(
+            self.child, seen_gone=self.child_gone, expected_start=self._child_start
+        )
+        kill_unless_seen_gone(
+            self.grandchild,
+            seen_gone=self.grandchild_gone,
+            expected_start=self._grandchild_start,
+        )
 
 
 @contextlib.contextmanager

@@ -35,7 +35,9 @@ sys.path.insert(0, str(_HERE))
 _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_launchd_lifecycle.py": 18,
     "test_launchd_lwcr.py": 11,
+    "test_launchd_paths.py": 6,
     "test_launchd_reading.py": 33,
+    "test_launchd_slow.py": 14,
     "test_launchd_switch.py": 26,
 }
 
@@ -49,18 +51,18 @@ _MIN_TESTS_BY_FILE: dict[str, int] = {
 # when a guard is deleted, so it would pass for exactly the deletion it exists to catch.
 # Exact rather than a floor, for the same reason there is no combined total: under ``>=``
 # an added guard becomes room a later deletion can hide in.
-_OWN_GUARD_TESTS = 2
+_OWN_GUARD_TESTS = 3
 
 
-def _grouped_suite() -> unittest.TestSuite:
+def _grouped_suite(loader: unittest.TestLoader | None = None) -> unittest.TestSuite:
     """Every ``test_*.py`` under ``tests/``, loaded as top-level modules.
 
     ``top_level_dir`` is the suite directory itself, so the modules need no ``__init__.py`` and
     no package name; unittest puts that directory on ``sys.path`` while loading, which is also
     how each suite reaches the shared ``_launchd_fixtures`` module beside it.
     """
-    loader = unittest.TestLoader()
-    return loader.discover(str(_SUITE_DIR), top_level_dir=str(_SUITE_DIR))
+    active_loader = loader if loader is not None else unittest.TestLoader()
+    return active_loader.discover(str(_SUITE_DIR), top_level_dir=str(_SUITE_DIR))
 
 
 def _tests_by_module(suite: unittest.TestSuite) -> dict[str, int]:
@@ -147,12 +149,19 @@ class GroupedSuiteDiscoveryTest(unittest.TestCase):
                 f"{floor} -- a test may have been removed from it",
             )
 
+    def test_load_tests_forwards_loader_name_patterns(self) -> None:
+        """``unittest -k`` sets ``loader.testNamePatterns`` and must reach grouped suites."""
+        loader = unittest.TestLoader()
+        loader.testNamePatterns = ["*test_exit_zero_is_loaded*"]
+        loaded = _tests_by_module(loader.loadTestsFromModule(sys.modules[__name__]))
+        self.assertEqual({"test_launchd_reading.py": 1}, loaded)
+
 
 def load_tests(
     loader: unittest.TestLoader, standard_tests: unittest.TestSuite, pattern: str | None
 ) -> unittest.TestSuite:
     """unittest's own hook: fold the grouped suites in beside this file's guards."""
-    standard_tests.addTests(_grouped_suite())
+    standard_tests.addTests(_grouped_suite(loader))
     return standard_tests
 
 

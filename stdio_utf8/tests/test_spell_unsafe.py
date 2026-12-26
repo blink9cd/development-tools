@@ -42,7 +42,26 @@ _LAYOUT = (
     0x2028,
     0x2029,
 )
-_UNSAFE = frozenset(map(chr, (*_CONTROLS, *_LAYOUT)))
+_INVISIBLE_CF_LATIN1 = (0x00AD,)
+_INVISIBLE_CF_BMP = (
+    0x200B,
+    *range(0x2060, 0x2065),
+    *range(0x206A, 0x2070),
+    0xFEFF,
+)
+_INVISIBLE_CF_TAGS = tuple(range(0xE0000, 0xE0080))
+_UNSAFE = frozenset(
+    map(
+        chr,
+        (
+            *_CONTROLS,
+            *_LAYOUT,
+            *_INVISIBLE_CF_LATIN1,
+            *_INVISIBLE_CF_BMP,
+            *_INVISIBLE_CF_TAGS,
+        ),
+    )
+)
 
 #: A clipboard-writing OSC 52 sequence, then a newline that would forge a second line.
 _HOSTILE = "01 \x1b]52;c;aGk=\x07\nBell.mp3"
@@ -80,10 +99,23 @@ class TestSpellUnsafe(unittest.TestCase):
 
     def test_each_direction_or_separator_mark_prints_as_four_hex_digits(self) -> None:
         """Four lowercase hex digits, never an uppercase or a short form."""
-        for code in _LAYOUT:
+        for code in (*_LAYOUT, *_INVISIBLE_CF_BMP):
             with self.subTest(code=hex(code)):
                 shown = stdio_utf8.spell_unsafe(f"a{chr(code)}b")
                 self.assertEqual(shown, f"a\\u{code:04x}b")
+
+    def test_soft_hyphen_and_tag_characters_print_escaped(self) -> None:
+        """Soft hyphen prints as ``\\xad``; supplementary tags print as ``\\U000e00XX``."""
+        self.assertEqual(stdio_utf8.spell_unsafe("a\u00adb"), "a\\xadb")
+        for code in _INVISIBLE_CF_TAGS:
+            with self.subTest(code=hex(code)):
+                shown = stdio_utf8.spell_unsafe(f"a{chr(code)}b")
+                self.assertEqual(shown, f"a\\U{code:08x}b")
+
+    def test_joiners_are_left_intact(self) -> None:
+        """ZWNJ (U+200C) and ZWJ (U+200D) stay intact for emoji and script shaping."""
+        text = "a\u200cb\u200dc"
+        self.assertEqual(stdio_utf8.spell_unsafe(text), text)
 
     def test_the_whole_set_and_nothing_beside_it(self) -> None:
         """Every code point up to U+206F is escaped exactly when it is in the set."""

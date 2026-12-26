@@ -26,10 +26,18 @@ _LIVE_TIMEOUT = 60.0
 #: A memory limit no child here comes near.
 _ROOMY = 1 << 31
 
+#: On Windows a venv's sys.executable is a shim launcher that spawns the real interpreter
+#: (two processes, different pid). Use the base interpreter so a leaf child is truly one process.
+_LEAF_PYTHON = (
+    getattr(sys, "_base_executable", sys.executable)
+    if sys.platform == "win32"
+    else sys.executable
+)
+
 #: A child that runs a grandchild for a second and waits for it: two processes at once.
 _SPAWNS_A_GRANDCHILD = (
     "import subprocess, sys\n"
-    "subprocess.run([sys.executable, '-c', 'import time; time.sleep(1)'], check=True)\n"
+    f"subprocess.run([{_LEAF_PYTHON!r}, '-c', 'import time; time.sleep(1)'], check=True)\n"
 )
 
 
@@ -94,12 +102,11 @@ class TreeUsageTests(unittest.TestCase):
         self.assertEqual(observer.max_processes, 2)
 
 
-@unittest.skipIf(sys.platform == "win32", "memory_limit= is refused on Windows")
 class LiveObserverTests(unittest.TestCase):
     def test_a_leaf_child_is_one_process(self) -> None:
         observer = bounded_run.TreeObserver()
         done = bounded_run.run_bounded(
-            [sys.executable, "-c", "import time; time.sleep(0.3)"],
+            [_LEAF_PYTHON, "-c", "import time; time.sleep(0.3)"],
             timeout=_LIVE_TIMEOUT,
             memory_limit=_ROOMY,
             tree_observer=observer,
@@ -110,7 +117,7 @@ class LiveObserverTests(unittest.TestCase):
     def test_a_child_that_ran_a_grandchild_is_seen_as_two(self) -> None:
         observer = bounded_run.TreeObserver()
         done = bounded_run.run_bounded_bytes(
-            [sys.executable, "-c", _SPAWNS_A_GRANDCHILD],
+            [_LEAF_PYTHON, "-c", _SPAWNS_A_GRANDCHILD],
             timeout=_LIVE_TIMEOUT,
             memory_limit=_ROOMY,
             tree_observer=observer,
@@ -126,7 +133,7 @@ class LiveObserverTests(unittest.TestCase):
             with self.subTest(run=run.__name__):
                 observer = bounded_run.TreeObserver()
                 done = run(  # type: ignore[operator]
-                    [sys.executable, "-c", code],
+                    [_LEAF_PYTHON, "-c", code],
                     timeout=_LIVE_TIMEOUT,
                     memory_limit=_ROOMY,
                     tree_observer=observer,
@@ -138,7 +145,7 @@ class LiveObserverTests(unittest.TestCase):
         observer = bounded_run.TreeObserver()
         code = "import os, sys; sys.stdout.write(str(os.getpid()))"
         with bounded_run.stream_bounded(
-            [sys.executable, "-c", code],
+            [_LEAF_PYTHON, "-c", code],
             timeout=_LIVE_TIMEOUT,
             memory_limit=_ROOMY,
             tree_observer=observer,

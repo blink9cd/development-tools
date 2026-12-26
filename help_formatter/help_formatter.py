@@ -31,13 +31,50 @@ Importers bind one class as their parser's ``formatter_class`` and nothing else:
 :class:`ReqAwareDefaultsFormatter`; :class:`RawNoneHidingFormatter`, for a CLI whose
 epilog is laid out by hand and whose ``None`` defaults mean "not given"; or
 :class:`UnsetHidingFormatter`, for a prose epilog and ``None`` or empty-list defaults that
-mean the same. The module is pure (no I/O, no filesystem access, no config), so it has no
+mean the same.
+
+Wrapping at hyphens
+-------------------
+argparse wraps help with ``textwrap``'s default ``break_on_hyphens=True``, so a narrow
+``--help`` prints ``seed-top-`` on one line and ``up`` on the next, and a name copied out of
+it does not run. :class:`ReqAwareDefaultsFormatter`, and so every class here, wraps option
+help and fills the description and epilog at whitespace only: it hands the text to
+argparse's own wrapping with each hyphen replaced by a stand-in character textwrap never
+breaks at, and puts the hyphens back afterward, so stdlib changes to wrapping (3.15's
+color-aware ``_split_lines``) still apply. A method on that shared base
+precedes ``RawDescriptionHelpFormatter`` and ``RawTextHelpFormatter`` in the MRO of any
+class composing it with them (:class:`RawNoneHidingFormatter`, and importers' own
+compositions), so each override hands off to the next class in the MRO whenever the
+formatter is one of those raw kinds, and a hand-laid epilog or help text stays as written.
+Usage lines need nothing, because argparse wraps them by whole option groups, never inside
+one.
+
+The module is pure (no I/O, no filesystem access, no config), so it has no
 dependencies and cannot fail at import time.
 """
 
 from __future__ import annotations
 
 import argparse
+
+# Stand-ins for "-" while argparse wraps. textwrap breaks a word only at a hyphen or an
+# em dash spelled "--", both ASCII "-", and never at another non-whitespace character, so
+# a stand-in holds the word whole while keeping its width (one character each). The first
+# is U+2011 NON-BREAKING HYPHEN; the second, a private-use character, covers text that
+# already holds the first. ANSI color sequences contain no "-", so none is disturbed.
+_HYPHEN_PLACEHOLDERS = ("\u2011", "\ue000")
+
+
+def _pick_placeholder(text: str) -> str | None:
+    """Return a hyphen stand-in absent from *text*, or ``None`` if it holds them all.
+
+    A stand-in already in the text would be turned into a hyphen on the way back. With
+    none free, the caller wraps as argparse does, hyphen breaks included.
+    """
+    for candidate in _HYPHEN_PLACEHOLDERS:
+        if candidate not in text:
+            return candidate
+    return None
 
 
 class ReqAwareDefaultsFormatter(argparse.ArgumentDefaultsHelpFormatter):
@@ -59,6 +96,37 @@ class ReqAwareDefaultsFormatter(argparse.ArgumentDefaultsHelpFormatter):
             return action.help
         return super()._get_help_string(action)
 
+    def _split_lines(self, text: str, width: int) -> list[str]:
+        """Wrap option help to *width* as argparse does, but never at a hyphen.
+
+        Delegates to argparse with each hyphen held as a stand-in character, so only the
+        break points change and the stdlib's own handling (whitespace collapse, 3.15's
+        color-aware wrapping) is inherited. A formatter composed with
+        ``RawTextHelpFormatter`` keeps that class's raw lines.
+        """
+        if isinstance(self, argparse.RawTextHelpFormatter):
+            return super()._split_lines(text, width)
+        placeholder = _pick_placeholder(text)
+        if placeholder is None:
+            return super()._split_lines(text, width)
+        lines = super()._split_lines(text.replace("-", placeholder), width)
+        return [line.replace(placeholder, "-") for line in lines]
+
+    def _fill_text(self, text: str, width: int, indent: str) -> str:
+        """Fill the description or epilog as argparse does, but never at a hyphen.
+
+        Delegates the same way as :meth:`_split_lines`. A formatter composed with
+        ``RawDescriptionHelpFormatter`` (or its raw-text subclass) keeps that class's
+        line breaks; see the module docstring.
+        """
+        if isinstance(self, argparse.RawDescriptionHelpFormatter):
+            return super()._fill_text(text, width, indent)
+        placeholder = _pick_placeholder(text)
+        if placeholder is None:
+            return super()._fill_text(text, width, indent)
+        filled = super()._fill_text(text.replace("-", placeholder), width, indent)
+        return filled.replace(placeholder, "-")
+
 
 class RawNoneHidingFormatter(
     ReqAwareDefaultsFormatter, argparse.RawDescriptionHelpFormatter
@@ -66,9 +134,10 @@ class RawNoneHidingFormatter(
     """Show real defaults; hide them for required options and a ``None`` default.
 
     Also keeps the description's and epilog's line breaks, for an epilog that lays out
-    prerequisites or exit codes as a table. The two bases override different methods, so
-    they compose. A default of ``None`` is no value a person could type, so it is not
-    shown: each such option's help should say instead what leaving it out means.
+    prerequisites or exit codes as a table. Both bases define the wrap methods, and the
+    shared base's overrides hand off to the raw class, so its line breaks win. A default
+    of ``None`` is no value a person could type, so it is not shown: each such option's
+    help should say instead what leaving it out means.
     """
 
     def _get_help_string(self, action: argparse.Action) -> str | None:

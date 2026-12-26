@@ -25,12 +25,14 @@ out of the POSIX walk's reach. ``bounded_run.md`` records why, and what has been
 ``memory_limit=`` bounds the tree's memory too: on macOS and Linux a watchdog thread sums the
 tree's footprint every ``boundedrun_memory.POLL_SECONDS`` and, past the limit, kills the tree
 and raises ``MemoryLimitExceeded`` (or ``MemoryWatchFailed``, killing it too, should a read
-fail); Windows refuses it before spawning (``src/boundedrun_memory.py``).
+fail). On Windows, the child's job object enforces ``JOB_OBJECT_LIMIT_JOB_MEMORY`` in the
+kernel and posts breaches to an I/O Completion Port associated before the child is resumed
+(``src/boundedrun_winjob.py``).
 
 Entry point assumptions
 -----------------------
 ``run_bounded`` is a drop-in for a capturing ``subprocess.run``: it bakes in ``capture_output``,
-``encoding``/``errors`` (the policy ``stdio_utf8`` defines) and ``check=False``, returns a
+``encoding``/``errors`` (the policy ``stdio_utf8`` defines), and ``check=False``, returns a
 ``CompletedProcess``, and raises ``subprocess.TimeoutExpired`` carrying partial output. Every
 existing ``except subprocess.TimeoutExpired`` handler therefore keeps working unchanged.
 ``stream_bounded`` alone does not capture: it hands the caller stdout to read as it comes.
@@ -47,7 +49,6 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
 
 # stdio_utf8 is the shared stream-policy library, resolved from this file's own location so the
 # module does not depend on where the tree lives or on the working directory.
@@ -55,11 +56,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "stdio_utf8"))
 
 import stdio_utf8
 
-# The wait itself (how long to block on the child, on which clock, and the kill-then-reread
-# order when it expires) lives in this tool's private src/, apart from the spawning and the
-# Windows job containment this file owns.
+# Private implementation helpers live in this tool's src/ folder.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
+from boundedrun_capture import OutputLimitExceeded as OutputLimitExceeded
+import boundedrun_contained
+from boundedrun_cpu import CpuObserver as CpuObserver
 from boundedrun_drain import (
     KILL_GRACE_SECONDS as KILL_GRACE_SECONDS,
     Clock,
@@ -69,165 +71,42 @@ from boundedrun_drain import (
     refuse_bad_call,
     sleep_inclusive_clock as sleep_inclusive_clock,
 )
+
+# The Win32 structure layouts and kernel32 function table, re-exported under their old names.
+from boundedrun_kernel32 import (
+    _KERNEL32_SIGNATURES as _KERNEL32_SIGNATURES,
+    _JobExtendedLimits as _JobExtendedLimits,
+    _ThreadEntry32 as _ThreadEntry32,
+    taskkill_bin,
+)
 import boundedrun_live
 from boundedrun_live import live_pids as live_pids  # public: is a child now reachable?
 import boundedrun_memory
 from boundedrun_memory import MemoryLimitExceeded as MemoryLimitExceeded
 from boundedrun_memory import MemoryWatchFailed as MemoryWatchFailed
 from boundedrun_memory import TreeObserver as TreeObserver
-import boundedrun_contained
-from boundedrun_cpu import CpuObserver as CpuObserver
 import boundedrun_posix_tree
 import boundedrun_spawn
+from boundedrun_spawn_flags import spawn_creationflags
 import boundedrun_stream
 from boundedrun_stream import BoundedStream as BoundedStream
-from boundedrun_spawn_flags import spawn_creationflags
-
-# The Win32 structure layouts and the kernel32 function table, re-exported under their old names.
-from boundedrun_kernel32 import (
-    _KERNEL32_SIGNATURES as _KERNEL32_SIGNATURES,
-    _JobExtendedLimits as _JobExtendedLimits,
-    _ThreadEntry32 as _ThreadEntry32,
+import boundedrun_winjob
+from boundedrun_winjob import (
+    _INVALID_HANDLE_VALUE as _INVALID_HANDLE_VALUE,
+    _JobApi as _JobApi,
+    _KernelJobApi as _KernelJobApi,
+    _WinJobMemoryApi,
 )
 
 #: Bound on the tree-kill call itself. A kill that cannot complete must not become the new hang.
 KILL_TIMEOUT_SECONDS = 10.0
 
-# Windows job containment: documented Win32 values and layouts, none exported by subprocess.
-
-#: Lets a descendant that explicitly asks for CREATE_BREAKAWAY_FROM_JOB leave the job, instead of
-#: that CreateProcess failing inside it. Settable only through the extended-limit class.
-_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
-_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-_TH32CS_SNAPTHREAD = 0x00000004
-_THREAD_SUSPEND_RESUME = 0x0002
-_ERROR_NO_MORE_FILES = 18
-
-#: PROCESS_SET_QUOTA | PROCESS_TERMINATE: the rights AssignProcessToJobObject requires.
-_ASSIGN_RIGHTS = 0x0100 | 0x0001
-
-#: Failure values: ResumeThread's (DWORD)-1, and INVALID_HANDLE_VALUE as a c_void_p restype
-#: returns it, with every bit of a pointer set.
-_RESUME_THREAD_FAILED = 0xFFFFFFFF
-_INVALID_HANDLE_VALUE = 2 ** (8 * ctypes.sizeof(ctypes.c_void_p)) - 1
-
-#: The exit code a job kill gives its members: the one ``taskkill /F`` gave them.
-_TERMINATED_EXIT_CODE = 1
-
-
-class _JobApi(Protocol):
-    """Job-object operations containment needs, each raising OSError; tests substitute a fake."""
-
-    def create_job(self) -> int:
-        """Create an empty job and return its handle."""
-
-    def assign(self, job: int, pid: int) -> None:
-        """Put process *pid* in *job*."""
-
-    def resume(self, pid: int) -> None:
-        """Resume the suspended process *pid*."""
-
-    def terminate(self, job: int) -> None:
-        """Terminate every process in *job*."""
-
-    def close(self, job: int) -> None:
-        """Close the handle to *job*."""
-
-
-class _KernelJobApi:
-    """The job seam over kernel32; each failing call raises the error Windows reported.
-
-    Library and last-error reader are arguments, so the whole sequence runs on any host against
-    C function pointers built from ``_KERNEL32_SIGNATURES``; only binding them is Windows-only.
-    """
-
-    def __init__(self, k32: ctypes.CDLL, last_error: Callable[[], OSError]) -> None:
-        """Wrap the loaded *k32*, reading the cause of each failure through *last_error*."""
-        self._k32 = k32
-        self._last_error = last_error
-
-    def _check(self, result: object) -> None:
-        """Raise the last error when a call returned its failure value, NULL or FALSE."""
-        if not result:
-            raise self._last_error()
-
-    def create_job(self) -> int:
-        """A new, empty job whose members may still break away when they explicitly ask to."""
-        job = self._k32.CreateJobObjectW(None, None)
-        self._check(job)
-        limits = _JobExtendedLimits()
-        limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        info_class = _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION
-        ref, size = ctypes.byref(limits), ctypes.sizeof(limits)
-        if not self._k32.SetInformationJobObject(job, info_class, ref, size):
-            # Read the cause before closing: the close is a kernel32 call too, and would replace it.
-            error = self._last_error()
-            self.close(job)
-            raise error
-        return int(job)
-
-    def assign(self, job: int, pid: int) -> None:
-        """Put *pid* in *job* through a handle opened with exactly the rights assignment needs."""
-        process = self._k32.OpenProcess(_ASSIGN_RIGHTS, False, pid)
-        self._check(process)
-        try:
-            self._check(self._k32.AssignProcessToJobObject(job, process))
-        finally:
-            self._k32.CloseHandle(process)
-
-    def resume(self, pid: int) -> None:
-        """Resume *pid*'s threads; a process created suspended has exactly one."""
-        thread_ids = self._thread_ids(pid)
-        if not thread_ids:
-            raise OSError(f"no thread found for the suspended child {pid}")
-        for thread_id in thread_ids:
-            thread = self._k32.OpenThread(_THREAD_SUSPEND_RESUME, False, thread_id)
-            self._check(thread)
-            try:
-                if self._k32.ResumeThread(thread) == _RESUME_THREAD_FAILED:
-                    raise self._last_error()
-            finally:
-                self._k32.CloseHandle(thread)
-
-    def _thread_ids(self, pid: int) -> list[int]:
-        """*pid*'s thread ids, from a system snapshot (Popen discards the thread handle)."""
-        snapshot = self._k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
-        if snapshot == _INVALID_HANDLE_VALUE:
-            raise self._last_error()
-        try:
-            entry = _ThreadEntry32(dwSize=ctypes.sizeof(_ThreadEntry32))
-            thread_ids: list[int] = []
-            more = self._k32.Thread32First(snapshot, ctypes.byref(entry))
-            while more:
-                if entry.th32OwnerProcessID == pid:
-                    thread_ids.append(entry.th32ThreadID)
-                more = self._k32.Thread32Next(snapshot, ctypes.byref(entry))
-            # A false return ends a walk at its end and on a failure alike; only the last error
-            # tells.
-            error = self._last_error()
-            if getattr(error, "winerror", None) != _ERROR_NO_MORE_FILES:
-                raise error
-            return thread_ids
-        finally:
-            self._k32.CloseHandle(snapshot)
-
-    def terminate(self, job: int) -> None:
-        """Terminate every process in *job*, whoever its parent was and whether or not it lives."""
-        self._check(self._k32.TerminateJobObject(job, _TERMINATED_EXIT_CODE))
-
-    def close(self, job: int) -> None:
-        """Close the job handle. Members still running keep running: no KILL_ON_JOB_CLOSE is set."""
-        # Unchecked on purpose: this runs in a finally, where raising would replace the run's own
-        # result or TimeoutExpired, and a failed close of our own handle leaves nothing to recover.
-        self._k32.CloseHandle(job)
-
-
 #: The job API this platform contains children with, or None where the process group already is
 #: the tree. A module attribute rather than a constant, so tests can route spawns through a fake.
-_job_api_factory: Callable[[], _JobApi] | None
+_job_api_factory: Callable[[], _WinJobMemoryApi] | None
 
 # An if, not a function-level assert: mypy did not narrow on `assert sys.platform == "win32"`
-# there (measured), and WinDLL, WinError and get_last_error are declared for win32 alone.
+# there (measured), and WinDLL, WinError, and get_last_error are declared for win32 alone.
 if sys.platform == "win32":
 
     def _bind_kernel32() -> ctypes.CDLL:  # pragma: only-on win32
@@ -243,7 +122,7 @@ if sys.platform == "win32":
         """The calling thread's last kernel32 error, as the ``OSError`` subclass it maps to."""
         return ctypes.WinError(ctypes.get_last_error())
 
-    def _win32_job_api() -> _JobApi:  # pragma: only-on win32
+    def _win32_job_api() -> _WinJobMemoryApi:  # pragma: only-on win32
         """The real job API, bound per spawn: reloading a loaded DLL only takes a reference."""
         return _KernelJobApi(_bind_kernel32(), _last_windows_error)
 
@@ -255,6 +134,9 @@ else:  # pragma: only-on posix
 #: leader already exited. The pid cannot be reused meanwhile; the child's Popen holds its handle.
 _JOBS: dict[int, tuple[_JobApi, int]] = {}
 
+#: Each memory-bounded Windows child's IOCP handle, by pid, closed in ``_release`` after stop.
+_JOB_PORTS: dict[int, tuple[_WinJobMemoryApi, int]] = {}
+
 
 def kill_tree(pid: int) -> None:
     """Kill process *pid* and every descendant it spawned.
@@ -265,10 +147,6 @@ def kill_tree(pid: int) -> None:
     or on POSIX a freeze of every group reachable from *pid*'s, then a kill of each
     (``boundedrun_posix_tree.freeze_and_kill``), where *pid* must lead its own process group.
     A *pid* below 2 raises ValueError on every platform, before anything is signaled.
-
-    The branch tests ``sys.platform == "win32"``, not ``os.name``, because mypy narrows on
-    ``sys.platform`` alone; ``kill_tree_posix`` narrows the same way, so its POSIX-only
-    ``os.killpg`` and ``signal.SIGKILL`` type-check on a Windows checkout.
     """
     boundedrun_posix_tree.refuse_unsignalable_root(pid)
     registered = _JOBS.get(pid)
@@ -280,24 +158,13 @@ def kill_tree(pid: int) -> None:
             api.terminate(job)
         return
     if sys.platform == "win32":
-        # taskkill /T walks the descendant tree by parent PID; /F is unconditional. A bounded
-        # capturing subprocess.run is safe here and only here: taskkill spawns nothing, so no
-        # grandchild can hold its pipes, which is the precondition the general case violates
-        # and this whole module exists to handle.
         subprocess.run(  # reliability: ignore[RL005] leaf; pragma: only-on win32
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            [taskkill_bin(), "/F", "/T", "/PID", str(pid)],
             capture_output=True,
             timeout=KILL_TIMEOUT_SECONDS,
             check=False,
         )
     else:  # pragma: only-on posix
-        # run_bounded and run_bounded_bytes start the child with start_new_session=True, so
-        # its process-group id is its pid and the group needs no lookup. os.getpgid must not
-        # be used: macOS refuses it (ESRCH) for a leader that has exited but is not yet
-        # reaped, which is exactly when a grandchild can still hold the pipes. The lookup
-        # would raise, kill nothing, and surface the timeout as an OSError instead. A member the
-        # kill cannot signal cannot hang the caller either: a survivor still holding the pipes
-        # makes the bounded re-read expire, which raises without output.
         boundedrun_posix_tree.kill_tree_posix(pid, KILL_TIMEOUT_SECONDS)
 
 
@@ -317,7 +184,7 @@ def _contain(proc: subprocess.Popen[_Stream], api: _JobApi) -> int:
         job = api.create_job()
         api.assign(job, proc.pid)
         api.resume(proc.pid)
-    except OSError:
+    except BaseException:
         proc.kill()
         if job is not None:
             api.close(job)
@@ -325,20 +192,64 @@ def _contain(proc: subprocess.Popen[_Stream], api: _JobApi) -> int:
     return job
 
 
-def _start_contained(proc: subprocess.Popen[_Stream]) -> None:
-    """Register a job for *proc* where needed; on POSIX its process group already is the tree."""
+def _start_contained(
+    proc: subprocess.Popen[_Stream], memory_limit: int | None = None
+) -> None:
+    """Register a job (and IOCP when *memory_limit* is set) for *proc* on Windows."""
     if _job_api_factory is None:
         return
     api = _job_api_factory()
-    _JOBS[proc.pid] = (api, _contain(proc, api))
+    if memory_limit is None:
+        _JOBS[proc.pid] = (api, _contain(proc, api))
+        return
+    job, port = boundedrun_winjob.contain_with_memory(proc, api, memory_limit)
+    _JOBS[proc.pid] = (api, job)
+    _JOB_PORTS[proc.pid] = (api, port)
 
 
 def _release(pid: int) -> None:
-    """Forget *pid*'s job and close its handle, if it has one."""
+    """Forget *pid*'s job and IOCP port and close their handles, if any."""
+    port_entry = _JOB_PORTS.pop(pid, None)
+    if port_entry is not None:
+        port_api, port = port_entry
+        port_api.close(port)
     registered = _JOBS.pop(pid, None)
     if registered is not None:
         api, job = registered
         api.close(job)
+
+
+def _make_win_watchdog(
+    proc: subprocess.Popen[_Stream],
+    memory: boundedrun_memory.MemoryBound,
+    kill_tree_fn: KillTreeFn,
+) -> boundedrun_winjob.WinJobMemoryWatchdog:  # pragma: only-on win32
+    """Build the IOCP watcher for *proc*'s already-contained Windows job."""
+    _job_api, job = _JOBS[proc.pid]
+    api, port = _JOB_PORTS[proc.pid]
+    return boundedrun_winjob.WinJobMemoryWatchdog(
+        proc.pid,
+        memory.limit,
+        api,
+        job,
+        port,
+        kill_tree_fn,
+        unreaped=lambda: proc.returncode is None,
+        observer=memory.observer,
+    )
+
+
+def _win_watchdog_factory(
+    memory: boundedrun_memory.MemoryBound | None,
+    kill_tree_fn: KillTreeFn,
+) -> (
+    Callable[[subprocess.Popen[_Stream]], boundedrun_winjob.WinJobMemoryWatchdog] | None
+):
+    """Factory for the Windows IOCP watcher when *memory* is a win32 bound, else None."""
+    if memory is not None and memory.reader is None:  # pragma: only-on win32
+        bound = memory
+        return lambda child: _make_win_watchdog(child, bound, kill_tree_fn)
+    return None
 
 
 def _drainer(
@@ -351,9 +262,18 @@ def _drainer(
     cpu: CpuObserver | None = None,
 ) -> Callable[[subprocess.Popen[_Stream]], tuple[_Stream, _Stream]]:
     """The drain the spawn runs on a registered child (property 8), bound to its bounds."""
+    contain: Callable[[subprocess.Popen[_Stream]], None] = (
+        _start_contained
+        if memory is None
+        else lambda child: _start_contained(child, memory.limit)
+    )
+    win_watchdog: (
+        Callable[[subprocess.Popen[_Stream]], boundedrun_winjob.WinJobMemoryWatchdog]
+        | None
+    ) = _win_watchdog_factory(memory, kill_tree_fn)
     return lambda child: boundedrun_contained.drain_contained(
         child, argv, timeout, kill_tree_fn, stdin_data, clock, memory,
-        contain=_start_contained, release=_release, cpu=cpu,
+        contain=contain, release=_release, cpu=cpu, win_watchdog=win_watchdog,
     )  # fmt: skip
 
 
@@ -375,37 +295,29 @@ def run_bounded(
     """Run *argv*, capturing text output, bounded by *timeout* with a real tree kill.
 
     *stdin_text* feeds the child on stdin; a pipe is opened only when it is given, and a caller
-    that passes nothing gets ``DEVNULL``, an immediate EOF. Deliberately not inheritance: this
-    run captures stdout, so the child cannot be interactive anyway, and a child
-    that reads stdin then eats the caller's own. `dnf` does exactly that, so a probe launched
-    from a script delivered on stdin (``bash -s``, ``curl | bash``) silently swallowed the rest
-    of that script and the shell exited 0. DEVNULL is also not the hazard inheritance was chosen
-    to avoid: a pipe nobody writes to would block; an EOF does not. Text rather than bytes, for
-    a caller whose input is text; see :func:`run_bounded_bytes` for the binary case. A ``str``
+    that passes nothing gets ``DEVNULL``, an immediate EOF. Text rather than bytes, for a
+    caller whose input is text; see :func:`run_bounded_bytes` for the binary case. A ``str``
     or ``bytes`` *argv* is a TypeError.
 
     *clock*, when given, measures *timeout* on it instead of ``time.monotonic()``, which stops
-    while a Mac sleeps: pass :func:`sleep_inclusive_clock` for a bound in wall time. The kill
-    then lands within one 30 s slice of awake time after the deadline. It raises ValueError with
-    non-empty *stdin_text*, before spawning: see ``refuse_clock_with_stdin`` for why.
+    while a Mac sleeps: pass :func:`sleep_inclusive_clock` for a bound in wall time. It raises
+    ValueError with non-empty *stdin_text*, before spawning.
 
     *hide_window* starts the child with no console window on Windows, and is ignored elsewhere.
-    A console-subsystem child of a parent with no console (``pythonw.exe``) is otherwise given a
-    new, visible one.
 
     *inherit_stderr* gives the child this process's own stderr instead of a pipe, so whatever
     it writes there reaches the operator as it is written, and the result's ``stderr`` is
-    ``""``; past *timeout*, the raised ``TimeoutExpired``'s ``stderr`` is ``None``. For a
-    long child run for its stdout alone, whose progress lines would otherwise wait in the
-    pipe until it ends.
+    ``""``; past *timeout*, the raised ``TimeoutExpired``'s ``stderr`` is ``None``.
 
-    *memory_limit*, in bytes, bounds the memory of the child's whole process tree: a watchdog
-    polls it and, past the limit, kills the tree and raises :class:`MemoryLimitExceeded` with
-    the partial output; one that cannot read the tree kills it too and raises
-    :class:`MemoryWatchFailed`. macOS and Linux only; elsewhere, and for a value that is not a
-    positive ``int``, ValueError before spawning. *tree_observer*, which needs it, is filled in
-    with how many processes the watchdog saw in the tree (:class:`TreeObserver`), and
-    *cpu_observer* with the child's CPU seconds once it is reaped (:class:`CpuObserver`).
+    *memory_limit*, in bytes, bounds the memory of the child's whole process tree. On macOS
+    and Linux a watchdog polls the tree; on Windows the child's job object enforces
+    ``JOB_OBJECT_LIMIT_JOB_MEMORY`` in the kernel and reports breaches over an I/O Completion
+    Port. Past the limit, the tree is killed and :class:`MemoryLimitExceeded` is raised with
+    the partial output; if watching fails, the tree is killed and :class:`MemoryWatchFailed`
+    is raised. Unknown platforms and any value that is not a positive ``int`` raise ValueError
+    before spawning. *tree_observer*, which needs *memory_limit*, records the max active
+    processes observed and the child's pid (:class:`TreeObserver`), and *cpu_observer* records
+    the child's CPU and peak memory at its reap (:class:`CpuObserver`).
 
     Deliberately not used as a context manager: ``Popen.__exit__`` calls an unbounded ``wait()``,
     which would reintroduce the very hang this module removes on the failed-kill path.
@@ -450,9 +362,9 @@ def run_bounded_bytes(
 
     Exists for a caller that runs a program such as git in binary mode with piped stdin. Kept a
     separate named function rather than a ``text: bool`` switch so each has one reason to exist
-    and mypy needs no ``@overload``. Its no-stdin arm is ``DEVNULL``, and *clock* means
-    what it does there, and so do *hide_window*, *memory_limit*, *tree_observer*, and
-    *cpu_observer*, for the same reasons as :func:`run_bounded`'s.
+    and mypy needs no ``@overload``. Its no-stdin arm is ``DEVNULL``, and *clock*,
+    *hide_window*, *memory_limit*, *tree_observer*, and *cpu_observer* mean what they do on
+    :func:`run_bounded`.
     """
     refuse_bad_call(argv, timeout, clock, stdin_bytes)
     memory = boundedrun_memory.memory_bound(memory_limit, sys.platform, tree_observer)
@@ -487,11 +399,22 @@ def stream_bounded(
     The caller reads the output as it comes, for a child whose output is too large to hold,
     while the tree stays under *timeout* (on ``time.monotonic()``) and *memory_limit*, killed by
     *kill_tree_fn*, as in :func:`run_bounded`; leaving the ``with`` early or by raising kills
-    it (``src/boundedrun_stream.py``). Every refusal, ``memory_limit=`` on Windows among them,
-    is raised here, before anything is spawned, and nothing starts until the stream is entered.
+    it (``src/boundedrun_stream.py``). Every refusal is raised here, before anything is
+    spawned, and nothing starts until the stream is entered.
     """
     refuse_bad_call(argv, timeout, None, None)
     memory = boundedrun_memory.memory_bound(memory_limit, sys.platform, tree_observer)
     flags = spawn_creationflags(platform=sys.platform, hide_window=hide_window)
-    spawn = boundedrun_stream.StreamSpawn(cwd, env, flags, _start_contained, _release)
+    contain: Callable[[subprocess.Popen[bytes]], None] = (
+        _start_contained
+        if memory is None
+        else lambda child: _start_contained(child, memory.limit)
+    )
+    win_watchdog: (
+        Callable[[subprocess.Popen[bytes]], boundedrun_winjob.WinJobMemoryWatchdog]
+        | None
+    ) = _win_watchdog_factory(memory, kill_tree_fn)
+    spawn = boundedrun_stream.StreamSpawn(
+        cwd, env, flags, contain, _release, win_watchdog
+    )
     return BoundedStream(argv, timeout, kill_tree_fn, memory, spawn)

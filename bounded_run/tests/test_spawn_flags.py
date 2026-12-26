@@ -6,8 +6,10 @@ The pure helper is pinned per platform on every host. The two spawn functions ar
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -117,71 +119,153 @@ class SpawnPassesTheFlagsTests(unittest.TestCase):
 
 
 class ResolveArgvTests(unittest.TestCase):
-    """Windows PATHEXT resolution for ``argv[0]`` without shell=True."""
+    """Pure, lock-free Windows PATH/PATHEXT resolution for ``argv[0]``."""
 
     def test_posix_returns_list_unchanged(self) -> None:
         import boundedrun_spawn
 
-        seen: list[object] = []
+        seen: list[str] = []
 
-        def fake_which(cmd: str, path: str | None = None) -> str | None:
-            seen.append((cmd, path))
-            return None
+        def fake_is_file(candidate: str) -> bool:
+            seen.append(candidate)
+            return True
 
         result = boundedrun_spawn.resolve_argv(
             ("exiftool", "-j"),
             None,
             platform="linux",
-            which=fake_which,
+            is_file=fake_is_file,
         )
         self.assertEqual(result, ["exiftool", "-j"])
         self.assertEqual(seen, [])
 
-    def test_win32_resolves_through_env_path_and_keeps_missing(self) -> None:
+    def test_win32_resolves_case_insensitive_path_and_pathext_and_skips_cwd_entries(
+        self,
+    ) -> None:
         import boundedrun_spawn
 
-        seen: list[tuple[str, str | None]] = []
+        existing = {r"C:\bin\exiftool.CMD", r"C:\bin\already.exe"}
+        probed: list[str] = []
 
-        def fake_which(cmd: str, path: str | None = None) -> str | None:
-            seen.append((cmd, path))
-            return r"C:\bin\exiftool.cmd" if cmd == "exiftool" else None
+        def fake_is_file(candidate: str) -> bool:
+            probed.append(candidate)
+            return candidate in existing
 
+        env = {"FOO": "1", "Path": ' ; . ; ".\\" ; "C:\\bin" ', "pathext": ".EXE;;.CMD"}
         self.assertEqual(
             boundedrun_spawn.resolve_argv(
-                ["exiftool", "-j"],
-                {"FOO": "1", "Path": r"C:\bin"},
-                platform="win32",
-                which=fake_which,
+                ["exiftool", "-j"], env, platform="win32", is_file=fake_is_file
             ),
-            [r"C:\bin\exiftool.cmd", "-j"],
+            [r"C:\bin\exiftool.CMD", "-j"],
         )
+        # Empty and "." PATH segments are skipped, so only C:\bin is probed.
+        self.assertEqual(probed, [r"C:\bin\exiftool.EXE", r"C:\bin\exiftool.CMD"])
+
+        # A command that already carries a PATHEXT suffix is tried verbatim.
         self.assertEqual(
             boundedrun_spawn.resolve_argv(
-                ["missing", "arg"],
-                {"FOO": "1"},
-                platform="win32",
-                which=fake_which,
+                ["already.exe"], env, platform="win32", is_file=fake_is_file
+            ),
+            [r"C:\bin\already.exe"],
+        )
+
+        # Missing bare command and empty argv stay unchanged.
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv(
+                ["missing", "arg"], env, platform="win32", is_file=fake_is_file
             ),
             ["missing", "arg"],
         )
         self.assertEqual(
             boundedrun_spawn.resolve_argv(
-                ["missing"], None, platform="win32", which=fake_which
+                [], env, platform="win32", is_file=fake_is_file
             ),
-            ["missing"],
-        )
-        self.assertEqual(
-            boundedrun_spawn.resolve_argv([], None, platform="win32", which=fake_which),
             [],
         )
+
+    def test_win32_explicit_env_without_path_does_not_inherit_parent_path(
+        self,
+    ) -> None:
+        import boundedrun_spawn
+
+        probed: list[str] = []
+
+        def fake_is_file(candidate: str) -> bool:
+            probed.append(candidate)
+            return candidate == r"C:\parent_bin\tool.CMD"
+
+        with mock.patch.dict(
+            os.environ, {"PATH": r"C:\parent_bin", "PATHEXT": ".CMD"}, clear=False
+        ):
+            # env={} has no PATH, so it must not inherit C:\parent_bin.
+            self.assertEqual(
+                boundedrun_spawn.resolve_argv(
+                    ["tool"], {}, platform="win32", is_file=fake_is_file
+                ),
+                ["tool"],
+            )
+            self.assertEqual(probed, [])
+
+            # env=None inherits parent PATH and PATHEXT without mutating os.environ.
+            before = dict(os.environ)
+            self.assertEqual(
+                boundedrun_spawn.resolve_argv(
+                    ["tool"], None, platform="win32", is_file=fake_is_file
+                ),
+                [r"C:\parent_bin\tool.CMD"],
+            )
+            self.assertEqual(dict(os.environ), before)
+
+    def test_win32_explicit_relative_path_resolves_or_keeps_missing(self) -> None:
+        import boundedrun_spawn
+
+        existing = {r".\tool.CMD"}
         self.assertEqual(
-            seen,
-            [
-                ("exiftool", r"C:\bin"),
-                ("missing", None),
-                ("missing", None),
-            ],
+            boundedrun_spawn.resolve_argv(
+                [r".\tool"],
+                {"PATH": ""},
+                platform="win32",
+                is_file=existing.__contains__,
+            ),
+            [r".\tool.CMD"],
         )
+        self.assertEqual(
+            boundedrun_spawn.resolve_argv(
+                [r".\absent"],
+                {"PATH": ""},
+                platform="win32",
+                is_file=existing.__contains__,
+            ),
+            [r".\absent"],
+        )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CWD resolution check")
+    def test_win32_bare_command_ignores_planted_cwd_file_but_explicit_relative_works(
+        self,
+    ) -> None:
+        import boundedrun_spawn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_dir = Path(tmp).resolve()
+            planted = cwd_dir / "planted_cwd_tool.cmd"
+            planted.write_text("@echo off\r\n", encoding="utf-8", newline="")
+            empty_path_dir = cwd_dir / "empty_bin"
+            empty_path_dir.mkdir()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_dir)
+                env = {"PATH": str(empty_path_dir)}
+                bare = boundedrun_spawn.resolve_argv(
+                    ["planted_cwd_tool"], env, platform="win32"
+                )
+                self.assertEqual(bare, ["planted_cwd_tool"])
+
+                explicit = boundedrun_spawn.resolve_argv(
+                    [r".\planted_cwd_tool"], env, platform="win32"
+                )
+                self.assertEqual(Path(explicit[0]).resolve(), planted)
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,6 @@ extras = []
 regenerable = ["**/__pycache__"]
 claude_files = ["settings.json"]
 home_files = []
-memory_snapshot = false
 rearm_commands = [
   "python tools/example_hooks.py --install",
   "python <path to git_workspace_backup.py> --mode install --repo <path to your repo>",

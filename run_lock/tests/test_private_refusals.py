@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Grouped suite: ``private=True`` refuses a planted parent, a planted lock file, and a mode.
 
-Another user cannot be conjured in a test, so another user's ownership is simulated by making
-``_euid`` report some other user; a hard link and a FIFO are real.
+Another user cannot be conjured in a test, so another user's ownership is simulated: on POSIX
+``_euid`` reports some other user, and on Windows ``_owner_sid`` some other owner. A hard link
+and a FIFO are real. What only Windows can show is in ``test_private_windows.py``.
 
 Entry point assumptions: loaded by the folder's aggregator, or run alone. The insert below
 reaches the subject one folder up, never the working directory.
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -22,10 +24,16 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import run_lock  # noqa: E402 - import follows the sys.path bootstrap above
-from _run_lock_cases import USUAL_UMASK, load_as_windows  # noqa: E402 - beside this module
+from _run_lock_cases import USUAL_UMASK, make_symlink  # noqa: E402 - beside this module
 
 #: ``os.mkdir`` itself, captured before any test patches it: a plant must not recurse.
 _REAL_MKDIR = os.mkdir
+
+#: Why a test of the group and other permission bits does not run on Windows.
+_NO_MODE_BITS = "Windows has no group or other permission bits"
+
+#: An account no machine has: its domain part is made up.
+_SOMEONE_ELSE = "S-1-5-21-1-2-3-1001"
 
 
 class _PrivateCase(unittest.TestCase):
@@ -39,7 +47,15 @@ class _PrivateCase(unittest.TestCase):
 
     def as_another_user(self) -> None:
         """From here on, every file this process made reads as someone else's."""
-        other = mock.patch.object(run_lock, "_euid", return_value=run_lock._euid() + 1)
+        # ``sys.platform`` itself, so each of the type check's passes reads one branch.
+        if sys.platform == "win32":  # pragma: only-on win32
+            other = mock.patch.object(
+                run_lock, "_owner_sid", return_value=_SOMEONE_ELSE
+            )
+        else:  # pragma: only-on posix
+            other = mock.patch.object(
+                run_lock, "_euid", return_value=run_lock._euid() + 1
+            )
         other.start()
         self.addCleanup(other.stop)
 
@@ -51,7 +67,6 @@ class _PrivateCase(unittest.TestCase):
         self.assertIn(reason, str(caught.exception))
 
 
-@unittest.skipIf(sys.platform == "win32", "private=True is POSIX-only")
 class PlantedParentTests(_PrivateCase):
     """A parent that appears between the walk's existence check and its own mkdir."""
 
@@ -74,10 +89,13 @@ class PlantedParentTests(_PrivateCase):
     def test_a_planted_symlink_to_a_directory_is_refused(self) -> None:
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir(mode=0o700)
-        self.plant_then_mkdir(lambda target: target.symlink_to(elsewhere))
+        self.plant_then_mkdir(
+            lambda target: make_symlink(self, target, elsewhere, folder=True)
+        )
         self.assert_refused(self.acquire, "not a real directory")
         self.assertFalse((elsewhere / "run.lock").exists())
 
+    @unittest.skipIf(sys.platform == "win32", _NO_MODE_BITS)
     def test_a_planted_directory_open_to_others_is_refused(self) -> None:
         self.plant_then_mkdir(lambda target: _REAL_MKDIR(target, 0o755))
         self.assert_refused(self.acquire, "open to other users")
@@ -97,7 +115,6 @@ class PlantedParentTests(_PrivateCase):
         lock.release()
 
 
-@unittest.skipIf(sys.platform == "win32", "private=True is POSIX-only")
 class PlantedLockFileTests(_PrivateCase):
     """A lock file already at the path that is not this user's own, single-named file."""
 
@@ -127,7 +144,7 @@ class PlantedLockFileTests(_PrivateCase):
 
     def test_a_fifo_is_refused_by_both_calls(self) -> None:
         # The check is ``sys.platform`` itself, so the type check's win32 pass reads the
-        # ``mkfifo`` below as unreachable; the class skip already keeps it off Windows.
+        # ``mkfifo`` below as unreachable.
         if sys.platform == "win32":
             self.skipTest("Windows has no named pipes")  # pragma: only-on win32
         os.mkfifo(self.lock_path, 0o600)  # pragma: only-on posix
@@ -159,12 +176,72 @@ class PlantedLockFileTests(_PrivateCase):
                     call()
         self.assertEqual(len(closed), 2, "each refusal must close what it opened")
 
+    @unittest.skipIf(sys.platform == "win32", _NO_MODE_BITS)
+    def test_a_file_open_to_other_users_is_refused_by_both_calls(self) -> None:
+        # A group/world-readable lock file lets other users take flock via O_RDONLY.
+        self.lock_path.write_bytes(b"")
+        self.lock_path.chmod(0o644)
+        for call in self.calls():
+            self.assert_refused(call, "open to other users")
+
+    def test_a_private_lock_and_an_ordinary_one_contend(self) -> None:
+        """A job that moves from one to the other still never runs twice."""
+        for first, second in ((True, False), (False, True)):
+            with self.subTest(first_is_private=first):
+                self.lock_path.unlink(missing_ok=True)
+                self.lock_path.touch(mode=0o600)
+                lock = run_lock.acquire(self.lock_path, private=first)
+                assert lock is not None
+                with lock:
+                    self.assertIsNone(run_lock.acquire(self.lock_path, private=second))
+                    self.assertTrue(run_lock.is_held(self.lock_path, private=second))
+
     def test_our_own_existing_lock_file_is_accepted(self) -> None:
         self.lock_path.write_bytes(b"")
+        self.lock_path.chmod(0o600)
         lock = run_lock.acquire(self.lock_path, private=True)
         assert lock is not None
         self.assertTrue(run_lock.is_held(self.lock_path, private=True))
         lock.release()
+
+    def test_make_private_dirs_stops_at_filesystem_root(self) -> None:
+        # Guard against infinite loop when exists() is False at filesystem root.
+        root = Path(Path.cwd().anchor)
+        with (
+            mock.patch.object(Path, "exists", return_value=False),
+            mock.patch.object(
+                run_lock.os, "mkdir", side_effect=OSError(errno.EACCES, "denied")
+            ),
+            self.assertRaises(OSError),
+        ):
+            run_lock._make_private_dirs(root)
+
+
+class SharedTests(_PrivateCase):
+    """The refusal of what other accounts may open, on Windows too, where no mode says so."""
+
+    def test_a_shared_file_and_a_shared_folder_are_each_refused(self) -> None:
+        def shared(kind: int) -> run_lock._Facts:
+            return run_lock._Facts(
+                mode=kind, links=1, is_link=False, is_ours=True, is_shared=True
+            )
+
+        with (
+            mock.patch.object(
+                run_lock, "_file_facts", return_value=shared(stat.S_IFREG)
+            ),
+            mock.patch.object(
+                run_lock, "_dir_facts", return_value=shared(stat.S_IFDIR)
+            ),
+        ):
+            self.assert_refused(
+                lambda: run_lock._refuse_unless_own_file(-1, self.lock_path),
+                "open to other users",
+            )
+            self.assert_refused(
+                lambda: run_lock._refuse_unless_own_dir(self.lock_path.parent),
+                "open to other users",
+            )
 
 
 class ModeAndPrivateTests(unittest.TestCase):
@@ -190,26 +267,15 @@ class ModeAndPrivateTests(unittest.TestCase):
         self.assert_value_error(0o644)
 
 
-class WindowsEuidTests(unittest.TestCase):
-    """The win32 ``_euid`` is never reached (private=True is refused first) and says so."""
+if sys.platform != "win32":  # pragma: only-on posix
 
-    def test_it_raises_enosys(self) -> None:
-        hidden = mock.patch.dict(os.__dict__)
-        hidden.start()
-        self.addCleanup(hidden.stop)
-        os.__dict__.pop("O_NOFOLLOW", None)
-        windows = load_as_windows(mock.Mock())
-        with self.assertRaises(OSError) as caught:
-            windows._euid()
-        self.assertEqual(caught.exception.errno, errno.ENOSYS)
+    class EuidTests(unittest.TestCase):
+        """Windows' own answer to whose a file is, is in ``test_private_windows.py``."""
 
-
-@unittest.skipIf(sys.platform == "win32", "POSIX ownership is not meaningful on NTFS")
-class EuidTests(unittest.TestCase):
-    def test_it_owns_what_this_process_creates(self) -> None:
-        made = tempfile.NamedTemporaryFile()
-        self.addCleanup(made.close)
-        self.assertEqual(run_lock._euid(), os.stat(made.name).st_uid)
+        def test_it_owns_what_this_process_creates(self) -> None:
+            made = tempfile.NamedTemporaryFile()
+            self.addCleanup(made.close)
+            self.assertEqual(run_lock._euid(), os.stat(made.name).st_uid)
 
 
 if __name__ == "__main__":  # pragma: no cover - direct execution entry point

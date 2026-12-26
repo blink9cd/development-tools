@@ -25,6 +25,9 @@ import run_lock  # noqa: E402 - import follows the sys.path bootstrap above
 #: The umask the mode tests run under: the usual one, which leaves 0o700 and 0o600 intact.
 USUAL_UMASK = 0o022
 
+#: Windows' refusal of a symlink to an account without that privilege or Developer Mode.
+_ERROR_PRIVILEGE_NOT_HELD = 1314
+
 
 class TempDirCase(unittest.TestCase):
     """A throwaway directory per test, and a lock path one missing folder below it."""
@@ -34,6 +37,20 @@ class TempDirCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.lock_path = self.root / "state" / "run.lock"
+
+
+def make_symlink(
+    case: unittest.TestCase, link: Path, target: Path, *, folder: bool = False
+) -> None:
+    """Point *link* at *target*, or skip *case* where this Windows account may not."""
+    try:
+        link.symlink_to(target, target_is_directory=folder)
+    except (
+        OSError
+    ) as exc:  # pragma: no cover - depends on a Windows privilege, not on us
+        if getattr(exc, "winerror", None) != _ERROR_PRIVILEGE_NOT_HELD:
+            raise
+        case.skipTest("this Windows account may not make a symlink")
 
 
 def load_as_windows(locking: Callable[[int, int, int], None]) -> ModuleType:

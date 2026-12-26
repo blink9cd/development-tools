@@ -228,6 +228,17 @@ class BoundedReadTests(unittest.TestCase):
             release.set()
         self.assertIsNone(result)
 
+    def test_a_non_oserror_in_bounded_call_propagates(self) -> None:
+        def broken() -> bytes:
+            raise ValueError("programming defect")
+
+        with self.assertRaisesRegex(ValueError, "programming defect"):
+            backup_fs.call_bounded(broken, 5.0)
+        with self.assertRaisesRegex(ValueError, "programming defect"):
+            backup_fs.read_bytes_or_late(
+                Path("/opt/fixture-defect"), 5.0, reader=lambda _: broken()
+            )
+
 
 class _RecordingReal:
     """A stand-in for FakeRunner's ``real`` that records calls and runs nothing."""

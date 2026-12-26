@@ -55,20 +55,23 @@ import stdio_utf8  # noqa: E402 - same bootstrap
 import backup_launchd  # noqa: E402 - a private src/ module; same bootstrap
 import backup_launcher  # noqa: E402 - same bootstrap
 import backup_notify  # noqa: E402 - same bootstrap
-import backup_status  # noqa: E402 - same bootstrap
 from backup_checkout import (  # noqa: E402 - same bootstrap
     Refused as _Refused,
     checkout_and_config,
+    checkout_roots,
     destination_override,
     in_linked_worktree,
     named_repo,
     repo_start,
 )
-from backup_agent_args import pinned_destination_problems  # noqa: E402 - same
-from backup_cli_options import unconsumed_options  # noqa: E402 - same bootstrap
+from backup_init import InitRequest, run_init  # noqa: E402 - same bootstrap
+from backup_cli_options import (  # noqa: E402 - same bootstrap
+    build_epilog,
+    unconsumed_options,
+)
 from backup_config import BackupConfig  # noqa: E402 - same bootstrap
-from backup_ledger import LedgerError, state_dir_for  # noqa: E402 - same bootstrap
-from backup_machine import MachineError, read_identity  # noqa: E402 - same bootstrap
+from backup_status_mode import StatusRequest, judge_destination  # noqa: E402 - same
+from backup_status_time import READ_CHECKOUT, StatusTime  # noqa: E402 - same bootstrap
 from backup_model import STATE_BASE_NAME  # noqa: E402 - same bootstrap
 from backup_proc import RunCmd, run_cmd  # noqa: E402 - same bootstrap
 from backup_roots import Roots  # noqa: E402 - same bootstrap
@@ -105,28 +108,7 @@ _LOGS_SHOWN = os_schedule_gen.logs_dir(Path("$HOME", STATE_BASE_NAME))
 #: script, so the pointer follows a rename.
 _COMPANION_DOC = Path(__file__).with_suffix(".md").name
 
-EPILOG = (
-    "Prerequisites: macOS; git on PATH; a [tool.workspace_backup] table in the nearest "
-    "pyproject.toml at or above the primary checkout, naming a destination whose parent "
-    "folder exists (for iCloud Drive: signed in, with Drive turned on); --mode verify with "
-    "--destination needs neither git nor that table. Without --repo, the repository "
-    "backed up is the checkout this script sits in. "
-    "Run order: (1) --mode run --dry-run prints the plan and writes nothing; (2) --mode "
-    "install loads the daily agent, its script in a primary checkout or, with --repo, "
-    "anywhere outside a linked worktree; loading it starts a run "
-    "unless today already has a complete snapshot; (3) --mode status, once that run has "
-    "finished; (4) before a restore, --mode verify --snapshot on the machine that took it. "
-    "Only a launchd-started run that takes a snapshot shows launchd can run the backup, "
-    "and one that fails says why in its error log under "
-    f"{_LOGS_SHOWN}. There is one agent per account: installing for another repository "
-    "replaces it. --mode uninstall removes the agent and keeps every snapshot and all "
-    "recorded state. Each option's help names the modes that use it; any other mode refuses "
-    "it rather than ignoring it. "
-    "Exit codes: 0 = done, as asked. 1 = needs attention: the run, status or verify "
-    "found a problem, which is printed. 2 = could not run or judge. "
-    f"{_COMPANION_DOC}, beside this script, lists what each mode exits 1 and 2 for, and "
-    "every problem status reports."
-)
+EPILOG = build_epilog(_COMPANION_DOC, _LOGS_SHOWN)
 
 
 @dataclass(frozen=True)
@@ -155,6 +137,8 @@ class Host:
     err: TextIO
     #: The fstab install hands backup_launchd.scratch_environment; None reads none.
     fstab: "Path | None" = None
+    #: Interactive input stream for --mode init; None treats init as non-interactive.
+    inp: "TextIO | None" = None
 
 
 def real_host() -> Host:
@@ -176,6 +160,7 @@ def real_host() -> Host:
         out=sys.stdout,
         err=sys.stderr,
         fstab=backup_launchd.LIVE_FSTAB,
+        inp=sys.stdin,
     )
 
 
@@ -196,7 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=MODES,
         help="run = take one snapshot; install / uninstall = add or remove the daily "
         "LaunchAgent; status = judge the destination's health; verify = check one snapshot "
-        "folder against its manifest and this machine's ledger.",
+        "folder against its manifest and this machine's ledger; init = scaffold a "
+        ".workspace-backup.toml from the checkout's gitignored paths.",
     )
     parser.add_argument(
         "--if-due",
@@ -220,7 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--destination",
         default=None,
-        help="run, status, install and verify: the destination directory, absolute or "
+        help="run, status, install, verify and init: the destination directory, absolute or "
         "starting with ~/, in place of the configured one; the configured destination "
         "when unset. Install pins whichever it is into the agent.",
     )
@@ -228,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         default=None,
-        help="run and install only: print the plan and write nothing.",
+        help="run, install and init only: print the plan or config preview and write nothing.",
     )
     parser.add_argument(
         "--repo",
@@ -242,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="verify only, and required there: the snapshot folder to check, absolute or "
         "starting with ~/, directly in the destination.",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=None,
+        help="init only: write .workspace-backup.toml without prompting for confirmation.",
     )
     return parser
 
@@ -260,7 +252,7 @@ def main(argv: "Sequence[str] | None", host: Host) -> int:
     try:
         return _HANDLERS[args.mode](args, host)
     except _Refused as exc:
-        return _refuse(host, str(exc))
+        return _refuse(host, str(exc), exc.code)
 
 
 def _consumer_row(args: argparse.Namespace) -> str:
@@ -363,30 +355,22 @@ def _uninstall_mode(args: argparse.Namespace, host: Host) -> int:
 def _status_mode(args: argparse.Namespace, host: Host) -> int:
     """Judge the destination; the verdict's code, its lines on stdout only when healthy."""
     _guard_state_base(host, create=False)
-    _, config = _configured(args, host)
-    agent = backup_launchd.installed_agent_reading(host.home, _launchctl(host))
-    try:
-        facts = backup_status.gather_facts(
-            destination=config.destination,
-            state=state_dir_for(_state_base(host), config.destination),
-            keep=config.keep,
-            agent=agent.state,
-            now=host.now(),
-            home=host.home,
-            run=host.run,
-            machine=read_identity(_state_base(host), host.hostname),
-        )
-    except (LedgerError, MachineError) as exc:
-        # StateReadError included: a recorded state file that exists but cannot be read.
-        raise _Refused(str(exc)) from exc
-    pinned = pinned_destination_problems(
-        backup_launchd.plist_path(host.home), config.destination, host.err
+    # The waiter's clock never steps back, unlike host.now.
+    timed = StatusTime(host.run, host.waiter.clock)
+    request = StatusRequest(
+        config=_configured(args, host, timed)[1],
+        home=host.home,
+        state_base=_state_base(host),
+        uid=host.uid,
+        waiter=host.waiter,
+        hostname=host.hostname,
+        now=host.now(),
+        err=host.err,
     )
-    problems = (*agent.problems, *pinned)
-    verdict = backup_status.judge(replace(facts, agent_problems=problems))
-    stream = host.out if verdict.code == backup_status.EXIT_HEALTHY else host.err
+    verdict = judge_destination(request, timed)
+    stream = host.out if verdict.code == EXIT_OK else host.err
     for line in verdict.lines:
-        print(line, file=stream)
+        print(stdio_utf8.spell_unsafe(line), file=stream)
     return verdict.code
 
 
@@ -401,7 +385,25 @@ def _verify_mode(args: argparse.Namespace, host: Host) -> int:
     return verify_snapshot_folder(request, out=host.out, err=host.err)
 
 
-def _configured(args: argparse.Namespace, host: Host) -> tuple[Roots, BackupConfig]:
+def _init_mode(args: argparse.Namespace, host: Host) -> int:
+    """Scaffold .workspace-backup.toml from the checkout's gitignored paths."""
+    start = repo_start(args.repo, default=host.start, home=host.home)
+    roots = checkout_roots(
+        start, home=host.home, run=host.run, named=args.repo is not None
+    )
+    request = InitRequest(
+        workspace=roots.workspace,
+        home=host.home,
+        destination=args.destination,
+        dry_run=bool(args.dry_run),
+        apply=bool(args.apply),
+    )
+    return run_init(request, run=host.run, inp=host.inp, out=host.out)
+
+
+def _configured(
+    args: argparse.Namespace, host: Host, timed: "StatusTime | None" = None
+) -> tuple[Roots, BackupConfig]:
     """The primary checkout and its configuration, with --keep and --destination applied.
 
     Refuses a --keep below one and a relative --destination before git runs, then whatever
@@ -410,7 +412,7 @@ def _configured(args: argparse.Namespace, host: Host) -> tuple[Roots, BackupConf
     if args.keep is not None and args.keep < 1:
         raise _Refused(f"--keep must be a positive integer, got {args.keep}")
     destination = destination_override(args.destination, host.home)
-    roots, config = _checkout_and_config(args, host)
+    roots, config = _checkout_and_config(args, host, timed)
     keep = config.keep if args.keep is None else args.keep
     if destination is None:
         destination = config.destination
@@ -418,16 +420,24 @@ def _configured(args: argparse.Namespace, host: Host) -> tuple[Roots, BackupConf
 
 
 def _checkout_and_config(
-    args: argparse.Namespace, host: Host
+    args: argparse.Namespace, host: Host, timed: "StatusTime | None" = None
 ) -> tuple[Roots, BackupConfig]:
     """The primary checkout --repo names, else the one *host* starts in, and its configuration.
 
     Refuses an unusable --repo, a start outside any git checkout, and a missing or invalid
-    configuration.
+    configuration. *timed*, status's own, bounds git and lets the files answer a late one.
     """
     start = repo_start(args.repo, default=host.start, home=host.home)
     named = args.repo is not None
-    return checkout_and_config(start, home=host.home, run=host.run, named=named)
+    if timed is None:
+        return checkout_and_config(start, home=host.home, run=host.run, named=named)
+    return checkout_and_config(
+        start,
+        home=host.home,
+        run=timed.runner(READ_CHECKOUT),
+        named=named,
+        git_late=lambda: READ_CHECKOUT in timed.late,
+    )
 
 
 def _launchctl(host: Host) -> backup_launchd.Launchctl:
@@ -448,10 +458,10 @@ def _state_base(host: Host) -> Path:
     return host.home / STATE_BASE_NAME
 
 
-def _refuse(host: Host, problem: str) -> int:
-    """Report *problem* as one line on *host*'s stderr; the could-not-run exit code."""
-    print(f"ERROR: {problem}", file=host.err)
-    return EXIT_UNRUNNABLE
+def _refuse(host: Host, problem: str, code: int = EXIT_UNRUNNABLE) -> int:
+    """Report *problem* as one line on *host*'s stderr; *code*, could not run by default."""
+    print(f"ERROR: {stdio_utf8.spell_unsafe(problem)}", file=host.err)
+    return code
 
 
 _RUN_MODE = "run"
@@ -462,6 +472,7 @@ _HANDLERS: "dict[str, _Handler]" = {
     "uninstall": _uninstall_mode,
     "status": _status_mode,
     "verify": _verify_mode,
+    "init": _init_mode,
 }
 #: The modes --mode accepts: the handler table's own keys, so neither can name one alone.
 MODES = tuple(_HANDLERS)
@@ -473,16 +484,11 @@ CONSUMED_OPTIONS: "dict[str, frozenset[str]]" = {
     # dry_run is named only because giving it selects RUN_PLAN_ROW instead of this row.
     _RUN_MODE: frozenset({"if_due", "keep", "destination", "dry_run", "repo"}),
     RUN_PLAN_ROW: frozenset({"dry_run", "keep", "destination", "repo"}),
-    # The agent reads the configuration every morning, so install overrides none of it but
-    # the destination, which it pins; --repo says where that configuration is, and is baked
-    # into the agent too.
     "install": frozenset({"time", "dry_run", "repo", "destination"}),
-    # The label is fixed, so the one agent goes whichever repository it backs up; --repo is
-    # only compared with the one it was backing up.
     "uninstall": frozenset({"repo"}),
     "status": frozenset({"keep", "destination", "repo"}),
-    # Verify reads the configuration only for the destination, from the script's checkout.
     "verify": frozenset({"snapshot", "destination"}),
+    "init": frozenset({"destination", "dry_run", "repo", "apply"}),
 }
 
 

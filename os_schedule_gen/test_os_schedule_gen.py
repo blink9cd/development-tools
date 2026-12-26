@@ -48,12 +48,17 @@ _MIN_TESTS_BY_FILE: dict[str, int] = {
     "test_cli.py": 26,
     "test_cli_extended.py": 16,
     "test_daily_forms.py": 9,
+    "test_dir_handles.py": 11,
+    "test_hardening.py": 12,
     "test_hostile_args.py": 10,
     "test_hostile_values.py": 11,
+    "test_install.py": 18,
+    "test_install_edge_cases.py": 12,
     "test_posix_units.py": 33,
     "test_samples.py": 2,
     "test_schedule_forms.py": 16,
     "test_task_xml.py": 10,
+    "test_task_xml_settings.py": 11,
 }
 # This module's own tests: the guards below, which are the only reason the file exists.
 # Kept apart from the grouped floors rather than summed into one total. A combined number

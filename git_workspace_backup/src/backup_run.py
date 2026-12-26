@@ -36,12 +36,13 @@ import os
 import stat
 import sys
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
+import stdio_utf8
 from backup_build import BuildRequest, build_snapshot, memory_repos
 from backup_config import BackupConfig
 from backup_fs import sha256_bytes
@@ -175,14 +176,11 @@ def run_backup(request: RunRequest, deps: RunDeps) -> int:
 def _run_recording_defects(
     request: RunRequest, deps: RunDeps, base: Path, state: Path
 ) -> _Outcome:
-    """:func:`_locked_run`, with any exception it lets escape recorded as a failed run.
+    """:func:`_locked_run`, with any unexpected exception recorded as a failed run.
 
-    The last resort behind the named catches, so a raise site nobody listed still leaves a
-    record, a notification and exit 1 rather than a traceback in the agent's log alone. The
-    traceback is kept, not printed here: it is printed once the outcome is recorded and
-    posted, because it is a defect to diagnose while stderr is only best effort, and a stream
-    that cannot be written must not cost the record. Exception only, never BaseException, so
-    an interrupt or an exit still stops the run.
+    Last resort behind the named catches: records, posts, and exits 1, printing the
+    traceback only after the outcome is recorded and posted (stderr is best effort).
+    Catches ``Exception`` only so interrupts still stop the run.
     """
     try:
         return _locked_run(request, deps, base, state)
@@ -215,16 +213,17 @@ def summarize_run(
     Deferred prunes are always listed: a folder that defers on every run is space that is
     never reclaimed, and this line is where that shows.
     """
-    parts = [f"snapshot {name}"]
+    esc = stdio_utf8.spell_unsafe
+    parts = [f"snapshot {esc(name)}"]
     if failed:
-        reasons = "; ".join(f"{item.item}: {item.reason}" for item in failed)
+        reasons = "; ".join(f"{esc(i.item)}: {esc(i.reason)}" for i in failed)
         parts.append(f"{len(failed)} failed item(s): {reasons}")
     if vanished:
         parts.append(f"{len(vanished)} vanished item(s): {listed_names(vanished)}")
     if pruned.deleted:
         parts.append(f"pruned {len(pruned.deleted)}")
     if pruned.deferred:
-        parts.append("prune deferred: " + ", ".join(pruned.deferred))
+        parts.append("prune deferred: " + ", ".join(esc(d) for d in pruned.deferred))
     return "; ".join(parts)
 
 
@@ -325,15 +324,12 @@ def _promote_and_prune(
     ledger = ledger.with_entry(
         LedgerEntry(name, STATE_PROMOTED, manifest.complete, manifest_sha256)
     )
-    # Saved before prune runs: prune is the step with no undo, and must never run while
-    # the newest snapshot is not yet durably in the ledger. A good snapshot the ledger does
-    # not hold is never pruned either, so it is named rather than left for nobody to find.
+    # Saved before prune runs (no undo): never prune while the newest snapshot is unledgered.
     unsaved = _save_problem(state, ledger)
     if unsaved is not None:
         detail = f"snapshot {name} is promoted and confirmed, but nothing was pruned: {unsaved}"
         return _Outcome(OUTCOME_FAILED, detail, EXIT_ATTENTION, name, manifest.failed)
-    # The run's own snapshot is protected: a clock set back far enough names it before keep
-    # snapshots already held, which would otherwise put it past the newest keep.
+    # Protect this run's snapshot against a clock set back past the newest keep entries.
     pruned = prune(config.destination, ledger, config.keep, protected=(name,))
     save_ledger(state, pruned.ledger)
     outcome = OUTCOME_COMPLETE if manifest.complete else OUTCOME_INCOMPLETE
@@ -422,21 +418,22 @@ def _finish(state: Path, deps: RunDeps, result: _Outcome) -> int:
         )
     line = f"{result.outcome}: {result.detail}"
     posted = result.code == EXIT_OK or deps.notify(NOTIFY_TITLE, line)
-    _say(deps.out if result.code == EXIT_OK else deps.err, line)
+    safe = stdio_utf8.spell_unsafe(line)
+    _say(deps.out if result.code == EXIT_OK else deps.err, safe)
     if not posted:
         _say(deps.err, "notification could not be posted")
     if result.trace:
-        _say(deps.err, result.trace.rstrip("\n"))
+        _say(deps.err, _escape_lines(result.trace.rstrip("\n").split("\n")))
     return result.code
 
 
-def _say(stream: TextIO, text: str) -> None:
-    """Print *text* to *stream*, best effort: a stream that cannot be written loses the line.
+def _escape_lines(lines: Iterable[str]) -> str:
+    """Escape terminal-unsafe characters on each line before joining with LF."""
+    return "\n".join(stdio_utf8.spell_unsafe(line) for line in lines)
 
-    Only ever called once the outcome is recorded and posted. A broken pipe or a closed log
-    raises OSError or ValueError from print; letting either escape would turn a recorded,
-    posted exit code into a traceback, which is worse than the one line it loses.
-    """
+
+def _say(stream: TextIO, text: str) -> None:
+    """Print *text* to *stream*, best effort; never raise past a recorded outcome."""
     try:
         print(text, file=stream)
     except (OSError, ValueError):
@@ -465,12 +462,12 @@ def _print_plan(request: RunRequest, deps: RunDeps) -> int:
     """Print what a run would do, having written nothing; exit as the run would start."""
     problem = _validation_problem(request, deps)
     if problem is not None:
-        print(f"cannot run: {problem}", file=deps.err)
+        print(stdio_utf8.spell_unsafe(f"cannot run: {problem}"), file=deps.err)
         return EXIT_UNRUNNABLE
     try:
         machine = read_identity(Path(os.path.realpath(request.base)), deps.hostname)
     except MachineError as exc:
-        print(f"cannot run: {exc}", file=deps.err)
+        print(stdio_utf8.spell_unsafe(f"cannot run: {exc}"), file=deps.err)
         return EXIT_UNRUNNABLE
     config, roots = request.config, request.roots
     code = EXIT_OK
@@ -487,5 +484,5 @@ def _print_plan(request: RunRequest, deps: RunDeps) -> int:
         f"home files: {', '.join(config.home_files) or '(none)'}",
         f"keep: {config.keep} complete snapshots",
     ]
-    print("\n".join(lines), file=deps.out)
+    print(_escape_lines(lines), file=deps.out)
     return code

@@ -34,20 +34,22 @@ a file that blocks on its first read, as an iCloud-offloaded one does, would han
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from operator import attrgetter
 from pathlib import Path
 
 from backup_build import EXTRAS_ZIP
 from backup_bundle import WORKTREE_PREFIX, WORKTREE_SUFFIX, is_object_id, parse_refs
-from backup_fs import sha256_bytes, sha256_file
+from backup_fs import STREAM_CHUNK_BYTES, sha256_file
 from backup_json import is_safe_relative_name
 from backup_model import BundleEntry, FailedItem, FileEntry, StashEntry, WorktreeHead
 from backup_proc import GIT_TIMEOUT_S, RunCmd
@@ -161,13 +163,22 @@ def verify_archive(zip_path: Path, members: Sequence[FileEntry]) -> "FailedItem 
             if bad is not None:
                 return FailedItem(label, f"corrupt member: {bad}")
             for member in members:
-                if sha256_bytes(archive.read(member.name)) != member.sha256:
+                if _sha256_zip_member(archive, member.name) != member.sha256:
                     return FailedItem(
                         label, f"member differs from its source: {member.name}"
                     )
     except _ARCHIVE_ERRORS as exc:
         return FailedItem(label, f"unreadable archive: {exc}")
     return None
+
+
+def _sha256_zip_member(archive: zipfile.ZipFile, name: str) -> str:
+    """Hex sha256 of archive member *name*, streamed in fixed-size chunks."""
+    digest = hashlib.sha256()
+    with archive.open(name, "r") as stream:
+        for chunk in iter(lambda: stream.read(STREAM_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def verify_snapshot(
@@ -339,10 +350,23 @@ def _git(
     return None, out
 
 
+def _clear_readonly_and_retry(
+    func: Callable[[str], object], path: str, _exc_info: object
+) -> None:  # pragma: only-on win32
+    """Clear the Windows read-only attribute (git pack files) and retry removal."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
 def _removal_failure(workdir: Path) -> "str | None":
     """Remove the restore directory *workdir*; why that failed, or None."""
     try:
-        shutil.rmtree(workdir)
+        if sys.platform == "win32":  # pragma: no branch - one platform per run
+            shutil.rmtree(
+                workdir, onerror=_clear_readonly_and_retry
+            )  # pragma: only-on win32
+        else:  # pragma: only-on posix
+            shutil.rmtree(workdir)
     except OSError as exc:
         return f"scratch cleanup failed: {exc}"
     return None

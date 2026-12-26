@@ -2,6 +2,19 @@
 
 Notable changes to this project, newest first.
 
+## 0.6.0 - 2026-12-26
+
+### Added
+
+- `run_lock`: private lock folders on Windows with inherited ACLs.
+- `agent_status`: per-row failure attribution so a slow or failed check does not hide others.
+
+### Changed
+
+- `git_workspace_backup`: escaped external paths and globs, streamed `extras.zip` with
+  ZIP64 support, and hardened Windows path and spool handling.
+- `worktree_sweep`: handled worktrees removed mid-sweep without aborting the run.
+
 ## 0.5.0 - 2026-12-17
 
 ### Added

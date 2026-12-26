@@ -16,6 +16,10 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "help_formatter"))
+import help_formatter  # noqa: E402 - import follows the sys.path bootstrap above
 
 #: One mebibyte, the unit every size option is given in.
 _MIB = 1024 * 1024
@@ -25,7 +29,7 @@ def _parse_args() -> argparse.Namespace:
     """The named options; every one has a default, so a bare run allocates a little and exits."""
     parser = argparse.ArgumentParser(
         description=__doc__.splitlines()[0],
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=help_formatter.ReqAwareDefaultsFormatter,
     )
     parser.add_argument("--chunk-mib", type=int, default=64, help="size of each chunk")
     parser.add_argument(

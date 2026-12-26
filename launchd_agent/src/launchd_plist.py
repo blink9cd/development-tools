@@ -16,12 +16,32 @@ launchd_agent, never from this module.
 from __future__ import annotations
 
 import plistlib
+import re
+import struct
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Union
+from xml.parsers.expat import ExpatError
 
 import os_schedule_gen
+
+#: What ``plistlib.loads`` raises for a corrupt file: its own InvalidFileException, expat's
+#: error, and unwrapped XML/binary/nesting errors (LookupError covers IndexError and KeyError).
+PLIST_PARSE_ERRORS: Final = (
+    plistlib.InvalidFileException,
+    ExpatError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    struct.error,
+    LookupError,
+    AttributeError,
+)
+#: A valid POSIX environment variable name for LaunchAgent ``EnvironmentVariables``.
+_ENV_KEY: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+#: Dynamic-linker variable prefix refused in LaunchAgent environments.
+_DYLD_PREFIX: Final = "DYLD_"
 
 #: The pause launchd keeps between two starts of a kept-alive agent that keeps exiting.
 _THROTTLE_S: Final = 10
@@ -84,10 +104,13 @@ def build_keepalive_plist(
     *path_value* alone sets.
     """
     os_schedule_gen.launchd_plist_path(Path(), label)
+    if not program_arguments:
+        raise ValueError("program_arguments must not be empty")
     if process_type not in PROCESS_TYPES:
         raise ValueError(
             f"ProcessType {process_type!r} is not one of {sorted(PROCESS_TYPES)}"
         )
+    _validate_environment(environment)
     variables = os_schedule_gen.launchd_environment(path_value, environment)
     stdout_path, stderr_path = log_paths
     return plistlib.dumps(
@@ -108,3 +131,18 @@ def build_keepalive_plist(
             **os_schedule_gen.associated_entry(apps),
         }
     )
+
+
+def _validate_environment(environment: Mapping[str, str]) -> None:
+    """Refuse malformed keys, ``DYLD_*`` loader overrides, and NUL values."""
+    for key, value in environment.items():
+        if _ENV_KEY.fullmatch(key) is None:
+            raise ValueError(f"invalid environment variable name: {key!r}")
+        if key.upper().startswith(_DYLD_PREFIX):
+            raise ValueError(
+                f"environment variable {key!r} is not allowed in a LaunchAgent plist"
+            )
+        if "\x00" in value:
+            raise ValueError(
+                f"environment variable {key!r} value must not contain NUL bytes"
+            )

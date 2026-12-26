@@ -228,12 +228,11 @@ class LiveGrandchildBoundaryTests(unittest.TestCase):
             # Probed before the assertion, so its failure cannot skip the probe and leave
             # cleanup signaling a pid that is already gone.
             pids.probe_exits()
+        self.assertTrue(pids.child_gone and pids.grandchild_gone)
         self.assertLess(
             elapsed,
             _LIVE_CEILING,
-            f"the bound did not hold: {elapsed:.1f}s for a "
-            f"{_LIVE_TIMEOUT}s timeout. "
-            "A surviving grandchild is holding the capture pipes.",
+            f"bound did not hold: {elapsed:.1f}s for {_LIVE_TIMEOUT}s",
         )
 
 
@@ -258,11 +257,9 @@ class GrandchildFixtureArgvTests(unittest.TestCase):
                 bounded_run.run_bounded(argv, timeout=_LIVE_TIMEOUT, cwd=cwd)
             stray = sorted(entry.name for entry in cwd.iterdir())
             pids.probe_exits()
+        self.assertTrue(pids.child_gone and pids.grandchild_gone)
         self.assertEqual(stray, [], "the fixture wrote a file beside its caller")
-        self.assertFalse(
-            caught.exception.stderr,
-            "the fixture wrote to stderr; a traceback means it crashed before the bound",
-        )
+        self.assertFalse(caught.exception.stderr, "the fixture wrote to stderr")
 
 
 #: Beyond every platform's pid ceiling, so even a kill that escaped its patch signals nothing.
@@ -435,20 +432,23 @@ _TESTS = Path(__file__).resolve().parent / "tests"
 #: Per-file floors. A test deleted from a grouped suite drops its file below its floor and fails
 #: here, rather than the suite shrinking unnoticed. Raise a floor when adding tests.
 _MIN_GROUPED_TESTS_BY_FILE = {
-    "test_cpu_observer.py": 13,
+    "test_both_limits.py": 8,
+    "test_cpu_observer.py": 22,
     "test_drain_clock.py": 15,
     "test_drain_entry_window.py": 3,
     "test_drain_interrupt.py": 6,
     "test_fixture_lifetime.py": 2,
     "test_inherit_stderr.py": 2,
     "test_job_containment.py": 11,
-    "test_kernel_job_api.py": 13,
+    "test_kernel_job_api.py": 20,
     "test_live_registry.py": 11,
     "test_memory_fail_closed.py": 18,
     "test_memory_limit.py": 11,
     "test_memory_readers.py": 26,
     "test_memory_watchdog.py": 15,
     "test_nested_tree_kill.py": 1,
+    "test_output_limit.py": 16,
+    "test_phase3_hardening.py": 10,
     "test_posix_tree.py": 29,
     "test_root_unreadable.py": 10,
     "test_spawn_flags.py": 8,
@@ -460,25 +460,33 @@ _MIN_GROUPED_TESTS_BY_FILE = {
     "test_stream_tree.py": 5,
     "test_tree_observer.py": 13,
     "test_tree_walk_bound.py": 6,
+    "test_winjob_memory.py": 14,
 }
 
 
-def _grouped_suite(pattern: str = "test_*.py") -> unittest.TestSuite:
+def _grouped_suite() -> unittest.TestSuite:
     """Discover the grouped suites under tests/, imported as top-level modules."""
-    return unittest.TestLoader().discover(
-        str(_TESTS), pattern=pattern, top_level_dir=str(_TESTS)
-    )
+    return unittest.TestLoader().discover(str(_TESTS), top_level_dir=str(_TESTS))
 
 
 class GroupedSuiteTests(unittest.TestCase):
     def test_every_grouped_file_is_discovered_and_meets_its_floor(self) -> None:
-        found = sorted(path.name for path in _TESTS.glob("test_*.py"))
-        self.assertEqual(found, sorted(_MIN_GROUPED_TESTS_BY_FILE))
+        loaded: dict[str, int] = {}
+        stack: list[unittest.TestSuite | unittest.TestCase] = [
+            unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
+        ]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, unittest.TestSuite):
+                stack.extend(item)
+            else:
+                key = f"{type(item).__module__}.py"
+                loaded[key] = loaded.get(key, 0) + 1
+        loaded.pop(f"{__name__}.py", 0)
+        self.assertEqual(sorted(loaded), sorted(_MIN_GROUPED_TESTS_BY_FILE))
         for filename, floor in _MIN_GROUPED_TESTS_BY_FILE.items():
             with self.subTest(file=filename):
-                self.assertGreaterEqual(
-                    _grouped_suite(filename).countTestCases(), floor
-                )
+                self.assertGreaterEqual(loaded[filename], floor)
 
 
 def load_tests(

@@ -1,5 +1,4 @@
-"""Grouped suite: ``private=True`` refuses a symlink at the lock path, creates privately, and
-is refused outright on Windows.
+"""Grouped suite: ``private=True`` refuses a symlink at the lock path, and creates privately.
 
 The symlink tests point a symlink at a REAL, separate file: a self-loop symlink fails with
 ELOOP whether or not the open asks for O_NOFOLLOW, and would prove nothing.
@@ -17,7 +16,6 @@ import sys
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -25,14 +23,13 @@ import run_lock  # noqa: E402 - import follows the sys.path bootstrap above
 from _run_lock_cases import (  # noqa: E402 - beside this module
     USUAL_UMASK,
     TempDirCase,
-    load_as_windows,
+    make_symlink,
 )
 
 #: A backdated mtime for the symlink's target, so a write that touched it would show.
 _OLD_MTIME = 1_000_000_000
 
 
-@unittest.skipIf(sys.platform == "win32", "private=True is POSIX-only")
 class SymlinkTests(TempDirCase):
     """A symlink at the lock path, pointing at a separate regular file."""
 
@@ -41,7 +38,7 @@ class SymlinkTests(TempDirCase):
         self.target = self.root / "elsewhere" / "victim"
         self.target.parent.mkdir()
         self.lock_path.parent.mkdir()
-        self.lock_path.symlink_to(self.target)
+        make_symlink(self, self.lock_path, self.target)
 
     def make_target(self) -> os.stat_result:
         """Create the target with content and a backdated mtime; return its stat."""
@@ -137,6 +134,10 @@ class ModeTests(TempDirCase):
         self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE(lock_path.parent.stat().st_mode), 0o700)
 
+
+class PrivateLockTests(TempDirCase):
+    """A private lock is still a lock."""
+
     def test_a_private_lock_is_taken_released_and_probed_like_any_other(self) -> None:
         lock_path = self.root / "run.lock"
         lock = run_lock.acquire(lock_path, private=True)
@@ -148,37 +149,6 @@ class ModeTests(TempDirCase):
 
     def test_an_absent_file_probes_free_privately_too(self) -> None:
         self.assertFalse(run_lock.is_held(self.root / "absent.lock", private=True))
-
-
-class WindowsPrivateTests(TempDirCase):
-    """On win32, ``private=True`` is refused with ENOSYS before anything is opened."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        # The win32 arm must not reference O_NOFOLLOW, which Windows lacks: hide it from os.
-        hidden = mock.patch.dict(os.__dict__)
-        hidden.start()
-        self.addCleanup(hidden.stop)
-        os.__dict__.pop("O_NOFOLLOW", None)
-        self.windows = load_as_windows(mock.Mock())
-        self.opened = mock.Mock(side_effect=AssertionError("os.open was called"))
-        patched = mock.patch.object(self.windows.os, "open", self.opened)
-        patched.start()
-        self.addCleanup(patched.stop)
-
-    def assert_enosys(self, call: Callable[[], object]) -> None:
-        """*call* raises ENOSYS, having opened and created nothing."""
-        with self.assertRaises(OSError) as caught:
-            call()
-        self.assertEqual(caught.exception.errno, errno.ENOSYS)
-        self.opened.assert_not_called()
-        self.assertFalse(self.lock_path.parent.exists())
-
-    def test_acquire_refuses(self) -> None:
-        self.assert_enosys(lambda: self.windows.acquire(self.lock_path, private=True))
-
-    def test_is_held_refuses(self) -> None:
-        self.assert_enosys(lambda: self.windows.is_held(self.lock_path, private=True))
 
 
 if __name__ == "__main__":  # pragma: no cover - direct execution entry point

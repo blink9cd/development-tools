@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -171,6 +172,30 @@ class InstallAgentTest(unittest.TestCase):
         with self.assertRaises(LaunchdError) as caught:
             self._install(fake)
         self.assertNotIn("bootstrap failed", str(caught.exception))
+
+    def test_fails_when_enable_fails(self) -> None:
+        fake = (
+            FakeLaunchctl(self)
+            .expect(BOOTOUT, OK)
+            .expect(PRINT, ABSENT)
+            .expect(ENABLE, (5, "", "nope\n"))
+        )
+        with self.assertRaisesRegex(LaunchdError, "launchctl enable failed"):
+            self._install(fake)
+        self.assertEqual([BOOTOUT, PRINT, ENABLE], fake.calls)
+
+
+class RealLaunchctlTest(unittest.TestCase):
+    """The host seam refuses non-macOS platforms cleanly."""
+
+    def test_refuses_linux_and_windows(self) -> None:
+        for platform_name in ("linux", "win32"):
+            with (
+                self.subTest(platform=platform_name),
+                mock.patch.object(launchd_agent.sys, "platform", platform_name),
+                self.assertRaisesRegex(LaunchdError, "only on macOS"),
+            ):
+                launchd_agent.real_launchctl()
 
 
 class UninstallAgentTest(unittest.TestCase):

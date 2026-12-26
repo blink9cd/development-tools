@@ -222,7 +222,8 @@ python3.12 /path/to/git_workspace_backup.py --mode install
 
 Install bakes the interpreter that ran it, and this script's resolved path, into the agent, so
 run install with the interpreter the agent should use, from a primary checkout unless `--repo`
-names the repository. It refuses a script in a linked worktree, which a worktree cleanup can
+names the repository. Run from a Homebrew formula, it bakes both through the formula's `opt`
+link, so the agent keeps working after an upgrade. It refuses a script in a linked worktree, which a worktree cleanup can
 later delete from under the agent, and names the script's folder in that refusal. Given
 `--repo`, install also bakes `--repo` and the resolved primary checkout into every firing.
 Either way it pins the destination, `--destination`'s or the configured one, resolved, as
@@ -242,14 +243,15 @@ on a heavily loaded Mac (measured 2026-11-23 on the site's auto-publish agent).
 
 | Argument | Required | Default | Description |
 | --- | --- | --- | --- |
-| `--mode MODE` | yes | n/a | `run` takes one snapshot; `install` and `uninstall` add or remove the daily LaunchAgent; `status` judges the destination's health; `verify` checks one snapshot folder against its manifest and this machine's ledger. |
+| `--mode MODE` | yes | n/a | `run` takes one snapshot; `install` and `uninstall` add or remove the daily LaunchAgent; `status` judges the destination's health; `verify` checks one snapshot folder against its manifest and this machine's ledger; `init` scaffolds a standalone `.workspace-backup.toml` from the checkout's gitignored paths. |
 | `--if-due` | no | off | `run` only, and not with `--dry-run`: only record a skip when the ledger already holds a complete snapshot taken today. What the agent runs. |
 | `--time HH:MM` | no | `DEFAULT_TIME` in `src/backup_launchd.py`, which `--help` prints | `install` only: the daily run time, on a 24-hour clock. |
 | `--keep N` | no | unset: the configured `keep` | `run` and `status`: complete snapshots to retain, in place of the configured `keep`; at least 1. |
-| `--destination DIR` | no | unset: the configured `destination` | `run`, `status`, `install` and `verify`: the destination directory, absolute or starting with `~/`, resolved as the configured one is; a relative path is refused. `install` pins the destination, this one or the configured one, into the agent. |
-| `--dry-run` | no | off | `run` and `install` only: print the plan and write nothing. |
+| `--destination DIR` | no | unset: the configured `destination` | `run`, `status`, `install`, `verify` and `init`: the destination directory, absolute or starting with `~/`, resolved as the configured one is; a relative path is refused. `install` pins the destination, this one or the configured one, into the agent. |
+| `--dry-run` | no | off | `run`, `install` and `init` only: print the plan or config preview and write nothing. |
 | `--repo PATH` | no | unset: the checkout this script sits in | every mode but `verify`: the repository to back up, absolute or starting with `~/`, and an existing directory; a linked worktree means its primary checkout. A path in no git checkout is refused, and so is a submodule or a repository made with `--separate-git-dir`, whose work tree is not its git directory's parent. `install` bakes the resolved primary checkout into the agent. |
 | `--snapshot DIR` | `verify` only, and required there | unset | the snapshot folder to check, absolute or starting with `~/`; it must sit directly in the destination, `--destination`'s or the configured one. |
+| `--apply` | no | off | `init` only: write `.workspace-backup.toml` without prompting for confirmation (cannot be combined with `--dry-run`). |
 
 ### Which modes take which options
 
@@ -259,14 +261,15 @@ reading the configured `keep`. A value equal to the option's default counts as n
 given. A dry run of `run` has its own row, because the plan reads no `--if-due`: on a day
 already covered it would still say it would write a snapshot.
 
-| Mode | `--if-due` | `--time` | `--keep` | `--destination` | `--dry-run` | `--repo` | `--snapshot` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `run` | yes | refused | yes | yes | yes, and it selects the `run --dry-run` row | yes | refused |
-| `run --dry-run` | refused | refused | yes | yes | yes | yes | refused |
-| `install` | refused | yes | refused | yes, pinned into the agent | yes | yes, baked into the agent | refused |
-| `uninstall` | refused | refused | refused | refused | refused | yes, compared with the repository the removed agent was backing up; the one agent is removed either way | refused |
-| `status` | refused | refused | yes | yes | refused | yes | refused |
-| `verify` | refused | refused | refused | yes, and then the checkout and configuration are not read | refused | refused | yes, required |
+| Mode | `--if-due` | `--time` | `--keep` | `--destination` | `--dry-run` | `--repo` | `--snapshot` | `--apply` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `run` | yes | refused | yes | yes | yes, and it selects the `run --dry-run` row | yes | refused | refused |
+| `run --dry-run` | refused | refused | yes | yes | yes | yes | refused | refused |
+| `install` | refused | yes | refused | yes, pinned into the agent | yes | yes, baked into the agent | refused | refused |
+| `uninstall` | refused | refused | refused | refused | refused | yes, compared with the repository the removed agent was backing up; the one agent is removed either way | refused | refused |
+| `status` | refused | refused | yes | yes | refused | yes | refused | refused |
+| `verify` | refused | refused | refused | yes, and then the checkout and configuration are not read | refused | refused | yes, required | refused |
+| `init` | refused | refused | refused | yes | yes | yes | refused | yes |
 
 This table restates `CONSUMED_OPTIONS` in `git_workspace_backup.py`, and
 `tests/test_companion_doc.py` fails when the two disagree. Install takes no `--keep` because
@@ -304,7 +307,8 @@ and hands the rest to the shared `launchd_agent` library
 Every call is the absolute `/bin/launchctl`, under the library's bound on each call, and each wait
 ends at the library's deadline; their values are in `launchd_agent.md`, not restated here.
 `launchctl print` has three answers: exit 0 is loaded, the library's `PRINT_ABSENT_RC` is
-absent, and anything else is unknown, a timeout or a `launchctl` that cannot run included. An
+absent, and anything else is unknown, a timeout or a `launchctl` that cannot run included;
+`status` alone tells a timeout apart, below. An
 unknown answer ends the wait at once rather than being polled. Any such failure, a wait that passes its deadline included, is one
 `ERROR:` line, exit 2: what launchd answered, then that the plist is written, that an agent loaded
 before the install may already be unloaded, and that re-running install recovers. `--dry-run`
@@ -370,15 +374,17 @@ removed all the same. A plist it cannot read that from is a warning, and removal
 
 ## Exit codes
 
-| Code | `run` | `status` | `install` and `uninstall` | `verify` |
-| --- | --- | --- | --- | --- |
-| `0` | a complete, verified, promoted snapshot; an `--if-due` run on a day already covered; a printed plan | healthy, perhaps with notes | launchd confirmed the agent loaded, or absent; a printed install plan | the manifest matches the ledger and every listed file matches the manifest; `verified: <name> (<n> files)`, followed by a note when the run recorded the snapshot incomplete |
-| `1` | an incomplete snapshot; a run that promoted nothing, or could not confirm or record what it did; another run holding the lock; a plan whose memory repositories cannot be listed | at least one problem, listed | never | a changed, missing or non-regular listed file, an unlisted file or folder, a manifest the ledger does not match, or no ledger entry once every listed file was judged |
-| `2` | could not run, below | could not judge, below | a refusal before anything was written, a plist that could not be written or removed, or a launchd step that failed, answered unknown or did not settle | could not judge, below |
+| Code | `run` | `status` | `install` and `uninstall` | `verify` | `init` |
+| --- | --- | --- | --- | --- | --- |
+| `0` | a complete, verified, promoted snapshot; an `--if-due` run on a day already covered; a printed plan | healthy, perhaps with notes | launchd confirmed the agent loaded, or absent; a printed install plan | the manifest matches the ledger and every listed file matches the manifest; `verified: <name> (<n> files)`, followed by a note when the run recorded the snapshot incomplete | printed a `.workspace-backup.toml` preview, declined to write, or wrote it |
+| `1` | an incomplete snapshot; a run that promoted nothing, or could not confirm or record what it did; another run holding the lock; a plan whose memory repositories cannot be listed | at least one problem, listed | never | a changed, missing or non-regular listed file, an unlisted file or folder, a manifest the ledger does not match, or no ledger entry once every listed file was judged | never |
+| `2` | could not run, below | could not judge, below | a refusal before anything was written, a plist that could not be written or removed, or a launchd step that failed, answered unknown or did not settle | could not judge, below | a refusal before anything was written, below |
+| `75` | never | a read ran out of time and nothing else is wrong, below | never | never | never |
 
 Every mode exits 2 for bad options, an option the mode does not use included, and off macOS.
 Every mode but `uninstall`, and `verify` given `--destination`, also exits 2 outside a git
-checkout and for a missing or invalid configuration: those two read neither.
+checkout; and every mode but `uninstall`, `init`, and `verify` given `--destination` exits 2
+for a missing or invalid configuration.
 
 - `run`, `status` and `install`, dry runs included, also exit 2 for a
   `$HOME/.workspace_backup` that is not a directory, not the effective user's, or writable by
@@ -398,6 +404,10 @@ checkout and for a missing or invalid configuration: those two read neither.
   absolute or holds a control character (Unicode category `Cc`: C0, DEL and C1), and a git directory whose name holds the `PATH`
   separator `:`.
 - `uninstall` also exits 2 for a relative `--repo`.
+- `init` also exits 2 for `--dry-run` combined with `--apply`, a relative or invalid
+  destination, `git status` failing, unexpected EOF during interactive prompts, or when
+  `.workspace-backup.toml` already exists (including as a dangling symlink) and writing is
+  requested.
 - `verify` also exits 2 without `--snapshot` or for a relative one, for an unsafe
   `$HOME/.workspace_backup`, and when it cannot judge the folder: a name that is not a snapshot
   name, a folder not directly in the destination, missing, not a directory or a symlink, a
@@ -416,10 +426,13 @@ checkout and for a missing or invalid configuration: those two read neither.
 snapshot's manifest, and iCloud's upload state for that snapshot's files. A state it cannot read,
 or a value it does not recognize, is a problem, never health. Its thresholds are `STALE_AFTER`,
 `UPLOAD_GRACE` and `MAX_SNAPSHOTS_PER_KEEP` in `src/backup_status.py`. It exits 1, listing every
-problem and then any notes, when:
+problem, then any late reads under `Ran out of time:` and any notes under `Notes:`, when one of
+these holds. The headings are what tells `agent_status` that the lines under them are no problem.
 
-- the last run failed or was incomplete, or it was skipped while the newest snapshot the ledger
-  holds is incomplete (a vanished source is neither: see *Vanished sources are not failures*);
+- the last run failed or was incomplete, and the line names when it finished, so the next run to
+  fail the same way reads as another failure; or it was skipped while the newest snapshot the
+  ledger holds is incomplete (a vanished source is neither: see *Vanished sources are not
+  failures*);
 - launchd reports the agent's state as unknown;
 - launchd keys the loaded agent's launch constraint on its program's code hash, so the next
   interpreter upgrade stops its next launch: the line is `launchd_agent`'s
@@ -451,6 +464,26 @@ problem and then any notes, when:
   machine that started with an empty ledger. Check it, and keep or delete it by hand; relabeling
   this machine would only turn such folders into another machine's, which no machine prunes.
   Only if a second machine uses the same label, edit the identity file on one of them.
+
+**Status ends by itself.** Whoever runs it waits only so long (Watchpost, 90 seconds), and a
+status killed from outside prints nothing, not even a failed run it had already read. So its four
+waits, git, launchd, the manifest, and the upload state, share one budget of 70 seconds
+(`STATUS_SHARES_S` in `src/backup_status_time.py`). Each may use its own share and whatever the
+ones before it left, so one that hangs never takes the time of the rest; one whose turn came with
+no time left says it `was not checked`. Listing the destination, which only feeds a note, gets
+`LISTING_LIMIT_S` out of the manifest's share, and past it a note says so. A run, an install and a
+restore keep their own, much longer bounds.
+
+When git is too slow to say which checkout this is, status takes the word of the checkout's own
+`.git` files (`roots_on_disk` in `src/backup_roots.py`), so the last run and the ledger are still
+judged. A run never does. When the files name no checkout either, there is nothing to judge: one
+`ERROR:` line, and exit 75 rather than 2.
+
+Otherwise, when git's answer, launchd's, that manifest or the upload state did not come in time,
+it exits 75 (`EXIT_TIMED_OUT`), naming each late read on stderr: a busy machine is not a broken
+backup. Only the tool's own bound counts, never a command that itself exits 124. Beside any problem
+above, or a destination that could not be judged, the code stays 1 or 2, and with a problem the
+late read is listed after it, under `Ran out of time:`.
 
 Otherwise it exits 0, with notes: an upload still pending inside `UPLOAD_GRACE`; a destination
 deliberately outside iCloud Drive, where the upload check does not apply; snapshot folders under
@@ -498,9 +531,11 @@ name derive the same label, which status reports as a problem: edit the file on 
 
 ## Configuration
 
-`[tool.workspace_backup]` in the nearest `pyproject.toml` at or above the primary checkout. That
-nearest file must hold the table, and an unknown key is refused. `run`, `status` and `install`
-load it; `uninstall` does not.
+Either a standalone `.workspace-backup.toml` at the primary checkout root (top-level keys,
+read first so non-Python repositories do not need a `pyproject.toml`), or
+`[tool.workspace_backup]` in the nearest `pyproject.toml` at or above the primary checkout.
+An unknown key is refused. `run`, `status` and `install` load it; `uninstall` and `init` do
+not (`init` scaffolds `.workspace-backup.toml`).
 
 | Key | Meaning |
 | --- | --- |
@@ -517,8 +552,9 @@ load it; `uninstall` does not.
 Every list entry is relative and has no empty, `.` or `..` component: an entry escaping its root
 would archive files nobody listed.
 
-**Whoever can edit this table chooses what is backed up.** It lives in the backed-up
-repository's own `pyproject.toml`, so a change merged there can add any file under the
+**Whoever can edit this configuration chooses what is backed up.** It lives in the backed-up
+repository's own `.workspace-backup.toml` or `pyproject.toml`, so a change merged there can
+add any file under the
 workspace, the Claude home or the home directory to the next snapshot, and every run reads the
 lists afresh. Install pins only the destination, so such a change cannot move where the
 installed agent writes; what goes there is still the table's. Review a change to it as you
@@ -695,7 +731,7 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | `src/backup_manifest.py` | the `MANIFEST.json` writer and total parser |
 | `src/backup_ledger.py` | the ledger, the last-run record, and the per-destination state directory |
 | `src/backup_config.py` | loading and validating the configuration |
-| `src/backup_roots.py` | the primary checkout through git's shared admin dir, the Claude home, and the linked-worktree test |
+| `src/backup_roots.py` | the primary checkout through git's shared admin dir, the Claude home, the linked-worktree test, and the checkout its own files name when git is too slow for status |
 | `src/backup_checkout.py` | the CLI's `--repo` and `--destination` resolved, the checkout and configuration they choose, and each refusal |
 | `src/backup_drift.py` | the ignored-path listing, and the pattern rules every list follows |
 | `src/backup_bundle.py` | one bundle with its refs, worktree heads and stash entries; dirty worktrees |
@@ -714,6 +750,9 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | `src/backup_staging.py` | making the run's staging folder fresh |
 | `src/backup_icloud.py` | per-file upload state through Foundation |
 | `src/backup_status.py` | status facts and the verdict |
+| `src/backup_status_mode.py` | `--mode status` once the destination is known: every read, then the verdict |
+| `src/backup_status_time.py` | status's one time budget, shared among its reads, and which of them ran out |
+| `src/backup_untracked.py` | the snapshot folders the ledger does not hold, by whose they are |
 | `src/backup_launchd.py` | install, uninstall and the agent's state, each through `../launchd_agent` |
 | `src/backup_preflight.py` | the CLI's refusals about the tool's own directory: a run in progress (the run lock probed through `../run_lock`, `private=True`), and a directory that is not this user's alone, which run and install then make owner-only |
 | `src/backup_restore_checks.py` | the refusals keeping `RESTORE.md`'s manifest values from changing what runs or where it writes |
@@ -721,6 +760,7 @@ The modules live in `src/`, private to this tool: nothing outside this folder im
 | `src/backup_launcher.py` | the Toolkit Launcher's client, found only in the script's own checkout and imported by location; whether install uses the launcher form |
 | `src/backup_cli_options.py` | which given options a mode's row does not consume, read from the parser |
 | `src/backup_snapshot_verify.py` | `--mode verify`: a promoted snapshot folder against its manifest and the ledger |
+| `src/backup_init.py` | `--mode init`: interactive and non-interactive `.workspace-backup.toml` scaffolding |
 
 `tests/test_companion_doc.py` fails when this map and `src/` disagree.
 

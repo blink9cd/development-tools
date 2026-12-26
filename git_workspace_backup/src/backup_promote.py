@@ -38,7 +38,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from backup_fs import read_bytes_bounded, read_regular_file, sha256_bytes
+from backup_fs import (
+    read_bytes_bounded,
+    read_bytes_or_late,
+    read_regular_file,
+    sha256_bytes,
+)
 from backup_machine import is_valid_label
 from backup_manifest import MANIFEST_NAME
 from backup_model import STATE_INCOMING, STATE_PROMOTED, Ledger, LedgerEntry
@@ -292,6 +297,14 @@ def read_manifest_beneath_destination(path: Path, timeout: float) -> "bytes | No
     process, and would read an oversized file whole into memory before its hash failed.
     """
     return read_bytes_bounded(path, timeout, reader=_read_beneath_destination)
+
+
+def read_manifest_or_late(path: Path, timeout: float) -> "bytes | None":
+    """:func:`read_manifest_beneath_destination`, raising ReadTimedOut past *timeout*.
+
+    For status, which must not call a manifest iCloud is still fetching unreadable.
+    """
+    return read_bytes_or_late(path, timeout, reader=_read_beneath_destination)
 
 
 def prune(

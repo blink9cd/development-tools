@@ -22,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import boundedrun_memory
 import boundedrun_memread
 
+_WatchFailed = boundedrun_memory.MemoryWatchFailed
+
 #: How long a test waits on something the watchdog should do at once.
 _PROMPT_SECONDS = 10.0
 #: A small process cap, patched in so an endless walk ends fast.
@@ -74,13 +76,16 @@ class TreeWalkBoundTests(unittest.TestCase):
             with self.assertRaises(boundedrun_memread.TreeWalkOverCap) as caught:
                 boundedrun_memread.tree_usage(1, reader, limit=1 << 40)
         self.assertIsInstance(caught.exception, OSError)
+        # The process count is the tree's own doing, so it never reads as our time limit.
+        self.assertNotIsInstance(caught.exception, boundedrun_memread.TreeWalkOverTime)
         self.assertIn(str(_SMALL_CAP), str(caught.exception))
         self.assertLessEqual(reader.reads, _SMALL_CAP + 1)
 
     def test_a_walk_past_its_deadline_fails_closed(self) -> None:
         clock = _StepClock(boundedrun_memread.MAX_WALK_SECONDS / 4)
-        with self.assertRaises(boundedrun_memread.TreeWalkOverCap):
+        with self.assertRaises(boundedrun_memread.TreeWalkOverTime) as caught:
             boundedrun_memread.tree_usage(1, _EndlessReader(0), clock=clock)
+        self.assertIsInstance(caught.exception, boundedrun_memread.TreeWalkOverCap)
 
     def test_a_walk_under_both_caps_still_sums_the_whole_tree(self) -> None:
         reader = _EndlessReader(1)
@@ -102,15 +107,16 @@ class WatchdogWalkTests(unittest.TestCase):
         self.assertGreater(watchdog.peak, 100)
         self.assertIsNone(watchdog.error)
 
-    def test_a_tree_forking_past_the_cap_raises_memory_watch_failed(self) -> None:
+    def _watch_failure(self, cap: str, value: float) -> _WatchFailed:
+        """Drain an endless tree with the walk's *cap* set to *value*; return what it raised."""
         killed = threading.Event()
 
         def drain() -> tuple[str, str]:
             assert killed.wait(timeout=_PROMPT_SECONDS)
             return "", ""
 
-        with mock.patch.object(boundedrun_memread, "MAX_WALK_PROCESSES", _SMALL_CAP):
-            with self.assertRaises(boundedrun_memory.MemoryWatchFailed) as caught:
+        with mock.patch.object(boundedrun_memread, cap, value):
+            with self.assertRaises(_WatchFailed) as caught:
                 boundedrun_memory.drain_watched(
                     42,
                     ["argv"],
@@ -121,10 +127,22 @@ class WatchdogWalkTests(unittest.TestCase):
                     lambda: None,
                     interval=0.001,
                 )
-        self.assertIsInstance(caught.exception, subprocess.SubprocessError)
-        self.assertIsInstance(
-            caught.exception.__cause__, boundedrun_memread.TreeWalkOverCap
-        )
+        return caught.exception
+
+    def test_a_tree_forking_past_the_cap_raises_memory_watch_failed(self) -> None:
+        failure = self._watch_failure("MAX_WALK_PROCESSES", _SMALL_CAP)
+        self.assertIsInstance(failure, subprocess.SubprocessError)
+        self.assertIsInstance(failure.__cause__, boundedrun_memread.TreeWalkOverCap)
+        self.assertIs(failure.read_error, failure.__cause__)
+        self.assertFalse(failure.walk_over_time)
+        self.assertTrue(failure.walk_over_count)
+        self.assertIn(f"TreeWalkOverCap: tree walk passed {_SMALL_CAP}", str(failure))
+
+    def test_a_walk_past_its_time_still_kills_and_says_it_was_the_time(self) -> None:
+        failure = self._watch_failure("MAX_WALK_SECONDS", -1.0)
+        self.assertTrue(failure.walk_over_time)
+        self.assertFalse(failure.walk_over_count)
+        self.assertIn("TreeWalkOverTime: tree walk passed", str(failure))
 
 
 if __name__ == "__main__":

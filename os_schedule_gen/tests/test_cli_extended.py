@@ -124,15 +124,10 @@ class OutputModeTests(unittest.TestCase):
             and isinstance(n.targets[0], ast.Name)
             and n.targets[0].id == "__all__"
         )
-        expected = {
-            "TASK_NAME",
-            "SYSTEMD_UNIT_BASENAME",
-            "LAUNCHD_LABEL",
-            "NO_ENVIRONMENT",
-            "Schedule",
-            "trigger_for_schedule",
-        }
-        self.assertTrue(expected.issubset(names), expected - set(names))
+        from test_hardening import EXPECTED_PUBLIC_SURFACE
+
+        self.assertEqual(set(names), EXPECTED_PUBLIC_SURFACE)
+        self.assertTrue(all(hasattr(sa, name) for name in EXPECTED_PUBLIC_SURFACE))
 
     def test_stdout_multiple_files_prints_headers(self) -> None:
         code, out, err = _run(*self._base("--target", "systemd", "--stdout"))

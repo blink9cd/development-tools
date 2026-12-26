@@ -68,7 +68,7 @@ recorded process through its own `Popen` handle can say so by setting `child_gon
 | Name | Kind | Meaning |
 | --- | --- | --- |
 | `record_fixture_pids()` | context manager → `FixturePids` | Exports fresh pid-file paths in both variables for the block, kills survivors on the way out, restores the environment, and fails a block that never probed. |
-| `FixturePids.probe_exits()` | method | Polls both recorded pids for exit, child first. Raises `AssertionError` when a pid was never recorded. |
+| `FixturePids.probe_exits()` | method | Polls both recorded pids concurrently under one shared deadline. Raises `AssertionError` when a pid was never recorded. |
 | `FixturePids.kill_survivors()` | method | Kills each recorded process not seen gone. Called by the context manager. |
 | `require_recorded_pid(pid_file)` | `-> int` | The recorded pid, or an `AssertionError` saying the child did not start its grandchild before the bound, or that the record is below 2 (0 would name the runner's own process group, 1 init). |
 | `is_running(pid)` | `-> bool` | Whether *pid* is still running, probed without signaling it. |
@@ -98,4 +98,4 @@ survivor can inherit an ignored SIGTERM from whatever launched the suite. On Win
 
 ## Requirements
 
-- Python 3.10+ (standard library only).
+- Python 3.11+ (standard library only).

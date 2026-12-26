@@ -34,15 +34,12 @@ from __future__ import annotations
 import enum
 import os
 import plistlib
-import struct
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
-from xml.parsers.expat import ExpatError
+from typing import Final, NoReturn
 
 #: The shared libraries this module reaches: the atomic file replacement, the bounded
 #: subprocess runner, and the scheduler artifacts whose label rule a plist must pass.
@@ -86,16 +83,26 @@ from os_schedule_gen import ASSOCIATED_KEY as ASSOCIATED_KEY  # noqa: E402 - sam
 from os_schedule_gen import NO_APPS as NO_APPS  # noqa: E402 - same bootstrap
 from os_schedule_gen import associated_entry as associated_entry  # noqa: E402 - same bootstrap
 from launchd_plist import KEEP_ALIVE_ALWAYS as KEEP_ALIVE_ALWAYS  # noqa: E402 - same bootstrap
+from launchd_plist import PLIST_PARSE_ERRORS  # noqa: E402 - same bootstrap
 from launchd_plist import PROCESS_TYPE_BACKGROUND as PROCESS_TYPE_BACKGROUND  # noqa: E402 - same bootstrap
 from launchd_plist import PROCESS_TYPE_INTERACTIVE as PROCESS_TYPE_INTERACTIVE  # noqa: E402 - same bootstrap
 from launchd_plist import PROCESS_TYPE_STANDARD as PROCESS_TYPE_STANDARD  # noqa: E402 - same bootstrap
 from launchd_plist import PROCESS_TYPES as PROCESS_TYPES  # noqa: E402 - same bootstrap
 from launchd_plist import RESTART_AFTER_FAILURE as RESTART_AFTER_FAILURE  # noqa: E402 - same bootstrap
 from launchd_plist import KeepAlivePolicy as KeepAlivePolicy  # noqa: E402 - same bootstrap
+from launchd_paths import stable_path as stable_path  # noqa: E402 - same bootstrap
 from launchd_plist import build_keepalive_plist as build_keepalive_plist  # noqa: E402 - same bootstrap
+from launchd_seam import EXIT_TIMED_OUT as EXIT_TIMED_OUT  # noqa: E402 - same bootstrap
+from launchd_seam import SESSION_CALL_TIMEOUT_S as SESSION_CALL_TIMEOUT_S  # noqa: E402 - same bootstrap
+from launchd_seam import Launchctl as Launchctl  # noqa: E402 - same bootstrap
+from launchd_seam import LaunchdError as LaunchdError  # noqa: E402 - same bootstrap
+from launchd_seam import LaunchdTimeout as LaunchdTimeout  # noqa: E402 - same bootstrap
+from launchd_seam import RunCmd as RunCmd  # noqa: E402 - same bootstrap
+from launchd_seam import capped as capped  # noqa: E402 - same bootstrap
 from launchd_text import LWCR_CDHASH_REASON as LWCR_CDHASH_REASON  # noqa: E402 - same bootstrap
 from launchd_text import LwcrKey as LwcrKey  # noqa: E402 - same bootstrap
 from launchd_text import PrintFields as PrintFields  # noqa: E402 - same bootstrap
+from launchd_text import disabled_entry_value as _disabled_entry_value  # noqa: E402 - same bootstrap
 from launchd_text import lwcr_key as lwcr_key  # noqa: E402 - same bootstrap
 from launchd_text import parse_daily_at as parse_daily_at  # noqa: E402 - same bootstrap
 from launchd_text import parse_disabled as parse_disabled  # noqa: E402 - same bootstrap
@@ -105,16 +112,18 @@ from launchd_text import print_fields as print_fields  # noqa: E402 - same boots
 LAUNCHCTL: Final = "/bin/launchctl"
 #: ``launchctl print``'s exit for a service its domain does not hold.
 PRINT_ABSENT_RC: Final = 113
-#: How long one wait for launchd to settle may take before the operation fails.
-DEFAULT_DEADLINE_S: Final = 30.0
+#: The bound on any one launchctl call. launchd answers in milliseconds at rest, but on a
+#: machine loaded with builds an answer can take tens of seconds and is still a good one.
+LAUNCHCTL_TIMEOUT_S: Final = 60.0
+#: How long one wait for launchd to settle may take before the operation fails: one whole slow
+#: call, and time to read again after it.
+DEFAULT_DEADLINE_S: Final = LAUNCHCTL_TIMEOUT_S + 30.0
 #: The pause between two reads of an agent's state while waiting.
 POLL_S: Final = 0.5
-#: The bound on any one launchctl call.
-LAUNCHCTL_TIMEOUT_S: Final = 10.0
 #: The plist mode: readable by launchd and the owner's tools, writable by the owner only.
 _PLIST_MODE: Final = 0o644
-#: Runs one argv under a timeout in seconds and returns the completed process.
-RunCmd = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+#: Upper bound on an installed LaunchAgent plist read into memory (1 MiB).
+_MAX_PLIST_BYTES: Final = 1024 * 1024
 
 
 class AgentState(enum.Enum):
@@ -123,22 +132,6 @@ class AgentState(enum.Enum):
     LOADED = "loaded"
     ABSENT = "absent"
     UNKNOWN = "unknown"
-
-
-class LaunchdError(Exception):
-    """launchd did not settle in the wanted state, or answered unknown."""
-
-
-@dataclass(frozen=True)
-class Launchctl:
-    """The host facts every step uses: how to run launchctl, the uid, and time."""
-
-    #: Runs an argv under a timeout in seconds; raises ``subprocess.TimeoutExpired`` on expiry.
-    run: RunCmd
-    #: The uid whose GUI domain the agent is loaded into.
-    uid: int
-    clock: Callable[[], float]
-    sleep: Callable[[float], None]
 
 
 @dataclass(frozen=True)
@@ -150,6 +143,8 @@ class ServicePrint:
     stdout: str
     #: Why the state is unknown, and ``""`` for a settled state.
     why: str
+    #: True when the state is unknown only because launchctl ran past its bound.
+    timed_out: bool = False
 
 
 def lwcr_needs_attention(reading: ServicePrint) -> bool:
@@ -186,15 +181,16 @@ def print_service(ctl: Launchctl, label: str) -> ServicePrint:
 
     The stdout is kept only on exit 0, since only a loaded agent's print describes it; an
     unknown answer carries its reason: a timeout, a launchctl that cannot run, or the exit
-    code with stderr's first line.
+    code with stderr's first line. A timeout is also marked ``timed_out``, so a caller can
+    tell a slow launchd from a failing one without reading the reason's text.
     """
     argv = [LAUNCHCTL, "print", service_target(ctl.uid, label)]
     try:
         done = ctl.run(argv, LAUNCHCTL_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return ServicePrint(
-            AgentState.UNKNOWN, "", f"timed out after {LAUNCHCTL_TIMEOUT_S:g} s"
-        )
+    except subprocess.TimeoutExpired as error:
+        # The bound that ran out, which a caller may have made shorter than this module's.
+        why = f"timed out after {error.timeout:g} s"
+        return ServicePrint(AgentState.UNKNOWN, "", why, timed_out=True)
     except OSError as error:
         # A missing or unrunnable launchctl is an unknown answer too, never a settled one.
         return ServicePrint(AgentState.UNKNOWN, "", f"could not run: {error}")
@@ -212,6 +208,12 @@ def agent_state(ctl: Launchctl, label: str) -> AgentState:
     return print_service(ctl, label).state
 
 
+def _raise_unknown(label: str, reading: ServicePrint) -> NoReturn:
+    """Raise for an unknown *reading*: LaunchdTimeout when it was only late."""
+    kind = LaunchdTimeout if reading.timed_out else LaunchdError
+    raise kind(f"{label}: launchctl print answered unknown ({reading.why})")
+
+
 def wait_for(
     ctl: Launchctl,
     label: str,
@@ -221,8 +223,8 @@ def wait_for(
     """Poll every ``POLL_S`` until launchd reports *wanted*.
 
     Raises LaunchdError at once on an unknown answer, naming its exit code and stderr's first
-    line, and at the deadline naming the state still read. Raises ValueError when *wanted* is
-    unknown, which is not an answer to wait for.
+    line (LaunchdTimeout when the read timed out), and at the deadline naming the state still
+    read. Raises ValueError when *wanted* is unknown, which is not an answer to wait for.
     """
     if wanted is AgentState.UNKNOWN:
         raise ValueError("a wait needs loaded or absent, not unknown")
@@ -232,9 +234,7 @@ def wait_for(
         if reading.state is wanted:
             return
         if reading.state is AgentState.UNKNOWN:
-            raise LaunchdError(
-                f"{label}: launchctl print answered unknown ({reading.why})"
-            )
+            _raise_unknown(label, reading)
         if ctl.clock() >= deadline:
             raise LaunchdError(
                 f"{label}: still {reading.state.value} after {deadline_s:g} s"
@@ -264,6 +264,21 @@ def _run_unchecked(
         ) from error
 
 
+def _run_checked(
+    ctl: Launchctl, argv: list[str], *, label: str
+) -> subprocess.CompletedProcess[str]:
+    """Run a launchctl verb that must exit 0, and return its completed process.
+
+    Raises LaunchdTimeout when it ran past its bound, and LaunchdError when it failed.
+    """
+    done = _run_unchecked(ctl, argv, label=label)
+    if done is None:
+        raise LaunchdTimeout(f"{label}: launchctl {argv[1]} timed out")
+    if done.returncode != 0:
+        raise LaunchdError(f"{label}: launchctl {argv[1]} failed")
+    return done
+
+
 def _bootstrap_failure(done: subprocess.CompletedProcess[str] | None) -> str | None:
     """What a non-zero bootstrap said, its exit and first output line, or None."""
     if done is None or done.returncode == 0:
@@ -271,6 +286,22 @@ def _bootstrap_failure(done: subprocess.CompletedProcess[str] | None) -> str | N
     lines = (done.stderr.strip() or done.stdout.strip()).splitlines()
     first = lines[0] if lines else ""
     return f"launchctl bootstrap failed (exit {done.returncode}): {first}"
+
+
+def _wait_loaded(
+    ctl: Launchctl,
+    label: str,
+    done: subprocess.CompletedProcess[str] | None,
+    deadline_s: float,
+) -> None:
+    """Wait for *label* to read LOADED, attaching *done*'s bootstrap error if it fails."""
+    try:
+        wait_for(ctl, label, AgentState.LOADED, deadline_s)
+    except LaunchdError as error:
+        failure = _bootstrap_failure(done)
+        if failure is None:
+            raise
+        raise LaunchdError(f"{error}; {failure}") from error
 
 
 def install_agent(
@@ -294,21 +325,14 @@ def install_agent(
     _run_unchecked(ctl, [LAUNCHCTL, "bootout", target], label=label)
     wait_for(ctl, label, AgentState.ABSENT, deadline_s)
     # Installing means on: launchd never loads a label its override record has disabled,
-    # however often it is bootstrapped, so the override is cleared first. On an enabled
-    # label it is a no-op, and like bootstrap its exit is not the check: the read-back is.
-    _run_unchecked(ctl, [LAUNCHCTL, "enable", target], label=label)
+    # however often it is bootstrapped, so the override is cleared and confirmed first.
+    _checked(ctl, "enable", label)
     # Bootstrap's exit codes are unreliable; the read-back below is the confirmation. A
     # non-zero exit is kept only to explain an agent that then never loads.
     done = _run_unchecked(
         ctl, [LAUNCHCTL, "bootstrap", _domain(ctl.uid), str(plist_path)], label=label
     )
-    try:
-        wait_for(ctl, label, AgentState.LOADED, deadline_s)
-    except LaunchdError as error:
-        failure = _bootstrap_failure(done)
-        if failure is None:
-            raise
-        raise LaunchdError(f"{error}; {failure}") from error
+    _wait_loaded(ctl, label, done, deadline_s)
 
 
 def uninstall_agent(
@@ -347,22 +371,26 @@ def is_disabled(ctl: Launchctl, label: str) -> bool:
     """Whether launchd's own override record has *label* disabled, which survives a login.
 
     Raises ValueError for a label :func:`service_target` refuses, and LaunchdError when
-    ``print-disabled`` fails or times out: an unread switch is never taken for either answer.
+    ``print-disabled`` fails (LaunchdTimeout when it times out): an unread switch is never
+    taken for either answer.
     """
     service_target(ctl.uid, label)  # validates the label before it reaches launchctl
     argv = [LAUNCHCTL, "print-disabled", _domain(ctl.uid)]
-    done = _run_unchecked(ctl, argv, label=label)
-    if done is None or done.returncode != 0:
-        raise LaunchdError(f"{label}: launchctl print-disabled failed")
-    return parse_disabled(done.stdout).get(label, False)
+    done = _run_checked(ctl, argv, label=label)
+    parsed = parse_disabled(done.stdout)
+    if label in parsed:
+        return parsed[label]
+    raw = _disabled_entry_value(done.stdout, label)
+    if raw is not None:
+        raise LaunchdError(
+            f"{label}: launchctl print-disabled returned unrecognized state {raw!r}"
+        )
+    return False
 
 
 def _checked(ctl: Launchctl, verb: str, label: str) -> None:
     """Run one ``launchctl <verb> gui/<uid>/<label>`` that must succeed."""
-    argv = [LAUNCHCTL, verb, service_target(ctl.uid, label)]
-    done = _run_unchecked(ctl, argv, label=label)
-    if done is None or done.returncode != 0:
-        raise LaunchdError(f"{label}: launchctl {verb} failed")
+    _run_checked(ctl, [LAUNCHCTL, verb, service_target(ctl.uid, label)], label=label)
 
 
 def _wait_switch(ctl: Launchctl, label: str, disabled: bool, deadline_s: float) -> None:
@@ -411,50 +439,42 @@ def enable_agent(
     The switch is polled until it reads enabled, by *deadline_s*. Raises LaunchdError,
     before launchctl runs, when no plist is installed at *plist_path*.
     """
-    if not plist_path.is_file():
+    if plist_path.is_symlink() or not plist_path.is_file():
         raise LaunchdError(
             f"{label}: no installed plist at {plist_path}; install it first"
         )
     _checked(ctl, "enable", label)
-    if agent_state(ctl, label) is not AgentState.LOADED:
+    reading = print_service(ctl, label)
+    if reading.state is AgentState.UNKNOWN:
+        _raise_unknown(label, reading)
+    if reading.state is AgentState.ABSENT:
         argv = [LAUNCHCTL, "bootstrap", _domain(ctl.uid), str(plist_path)]
         # As in install_agent, the read-back below, not bootstrap's exit, is the check.
-        _run_unchecked(ctl, argv, label=label)
-        wait_for(ctl, label, AgentState.LOADED, deadline_s)
+        done = _run_unchecked(ctl, argv, label=label)
+        _wait_loaded(ctl, label, done, deadline_s)
     _wait_switch(ctl, label, False, deadline_s)
 
 
-#: What ``plistlib.load`` raises for a corrupt file. Its own InvalidFileException and
-#: expat's error cover most; the rest escape it unwrapped: in XML, a value no number or
-#: date holds (ValueError, AttributeError for a date its pattern misses, OverflowError),
-#: a close with nothing open (IndexError) and an encoding Python does not know
-#: (LookupError, from expat); in a binary plist on an older plistlib, struct.error,
-#: KeyError, IndexError and the same ValueError and OverflowError; and in either, a
-#: pathologically nested document (RecursionError). LookupError is the base of
-#: IndexError and KeyError, so it names all three.
-_PLIST_PARSE_ERRORS: Final = (
-    plistlib.InvalidFileException,
-    ExpatError,
-    ValueError,
-    OverflowError,
-    RecursionError,
-    struct.error,
-    LookupError,
-    AttributeError,
-)
+#: What a corrupt plist raises, under the name signed_app reads it by.
+_PLIST_PARSE_ERRORS: Final = PLIST_PARSE_ERRORS
 
 
 def installed_plist(path: Path) -> dict[str, object] | None:
     """The installed plist at *path* as a dict, or None when none is installed.
 
     A plist whose top level is not a dictionary is no agent's, so it reads as None too.
-    Raises LaunchdError for a file plistlib cannot parse, which is corrupt, not absent.
+    Raises LaunchdError for a symlink, oversized, unreadable, or corrupt plist.
     """
-    if not path.is_file():
-        return None
     try:
-        with path.open("rb") as handle:
-            loaded = plistlib.load(handle)
+        raw = atomic_write.read_bytes_nofollow(path, max_bytes=_MAX_PLIST_BYTES).data
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise LaunchdError(
+            f"the installed plist {path} is unreadable: {error}"
+        ) from error
+    try:
+        loaded = plistlib.loads(raw)
     except _PLIST_PARSE_ERRORS as error:
         raise LaunchdError(
             f"the installed plist {path} is unreadable: {error}"
@@ -464,7 +484,7 @@ def installed_plist(path: Path) -> dict[str, object] | None:
 
 def real_launchctl() -> Launchctl:  # pragma: no cover - real host seam
     """The Launchctl of this process: the real launchctl, its own uid, and real time."""
-    if sys.platform == "win32":
+    if sys.platform != "darwin":
         raise LaunchdError("launchd exists only on macOS")
     return Launchctl(
         run=lambda argv, timeout: run_bounded(argv, timeout=timeout),

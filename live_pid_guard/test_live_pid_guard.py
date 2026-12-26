@@ -125,6 +125,20 @@ class RequireRecordedPidTests(unittest.TestCase):
                     self.assertIn("not a pid a fixture records", str(caught.exception))
                     self.assertIn(pid_file.name, str(caught.exception))
 
+    def test_non_ascii_digits_and_huge_pids_are_refused(self) -> None:
+        # L24: only bounded ASCII digits are valid pid records.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            for text in ("\u0664\u0662\u0664\u0662", "9" * 20):
+                with self.subTest(text=text):
+                    _write_pid(pid_file, text)
+                    with self.assertRaises(AssertionError):
+                        lpg.require_recorded_pid(pid_file)
+            _write_pid(pid_file, "2147483648")
+            with self.assertRaises(AssertionError) as caught:
+                lpg.require_recorded_pid(pid_file)
+            self.assertIn("not a pid a fixture records", str(caught.exception))
+
 
 class ProbeTests(unittest.TestCase):
     def test_a_live_process_is_running_and_the_probe_leaves_it_alone(self) -> None:
@@ -137,6 +151,26 @@ class ProbeTests(unittest.TestCase):
         pid = _reaped_pid(self)
         self.assertFalse(lpg.is_running(pid))
         self.assertTrue(lpg.gone_within(pid, _CHILD_WAIT_SECONDS))
+
+    def test_gone_within_checks_once_more_after_deadline(self) -> None:
+        # Even with a zero deadline, a final is_running check runs before returning.
+        pid = _reaped_pid(self)
+        self.assertTrue(lpg.gone_within(pid, 0.0))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX kill(pid, 0) behavior")
+    def test_posix_probe_handles_permission_error_and_overflow_error(self) -> None:
+        # EPERM means another UID owns the pid (still running); OverflowError
+        # means the pid cannot exist.
+        with (
+            mock.patch.object(lpg, "_exited_awaiting_reap", return_value=False),
+            mock.patch.object(os, "kill", side_effect=PermissionError("EPERM")),
+        ):
+            self.assertTrue(lpg._is_running_on_posix(4242))
+        with (
+            mock.patch.object(lpg, "_exited_awaiting_reap", return_value=False),
+            mock.patch.object(os, "kill", side_effect=OverflowError("too large")),
+        ):
+            self.assertFalse(lpg._is_running_on_posix(4242))
 
     @unittest.skipIf(
         sys.platform == "darwin" and sys.version_info < (3, 13),
@@ -208,11 +242,48 @@ class KillUnlessSeenGoneTests(unittest.TestCase):
             gone = Path(tmp) / "gone.pid"
             _write_pid(gone, "4242")
             # ESRCH as POSIX reports a vanished pid, and the bare OSError Windows raises.
-            for error in (ProcessLookupError(), OSError(22, "invalid parameter")):
+            for error in (
+                ProcessLookupError(),
+                OSError(22, "invalid parameter"),
+                OverflowError("pid too large"),
+            ):
                 with self.subTest(error=type(error).__name__):
                     with mock.patch.object(os, "kill", side_effect=error) as kill:
                         lpg.kill_unless_seen_gone(gone, seen_gone=False)
                     kill.assert_called_once()
+
+    def test_start_time_mismatch_skips_signaling_reused_pid(self) -> None:
+        # L24: optional portable start-time verification prevents killing a reused pid.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            _write_pid(pid_file, "4242")
+            with (
+                mock.patch.object(lpg, "_process_start_time", return_value="99999"),
+                mock.patch.object(os, "kill") as kill,
+            ):
+                lpg.kill_unless_seen_gone(
+                    pid_file, seen_gone=False, expected_start="12345"
+                )
+            kill.assert_not_called()
+            with (
+                mock.patch.object(lpg, "_process_start_time", return_value="12345"),
+                mock.patch.object(os, "kill") as kill,
+            ):
+                lpg.kill_unless_seen_gone(
+                    pid_file, seen_gone=False, expected_start="12345"
+                )
+            kill.assert_called_once()
+
+    def test_process_start_time_parses_proc_stat_and_handles_missing_proc(self) -> None:
+        fields = " ".join(["0"] * 18 + ["987654", "0"])
+        valid_stat = f"4242 (my ) proc) S {fields}\n"
+        self.assertEqual(lpg._parse_proc_stat_start(valid_stat), "987654")
+        self.assertIsNone(lpg._parse_proc_stat_start("no parens"))
+        self.assertIsNone(lpg._parse_proc_stat_start("4242 (p) S 1 2"))
+        with mock.patch.object(Path, "read_text", return_value=valid_stat):
+            self.assertEqual(lpg._process_start_time(4242), "987654")
+        with mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertIsNone(lpg._process_start_time(4242))
 
     def test_a_record_below_two_is_never_signaled(self) -> None:
         """Regression: a record of 0 sent SIGKILL to the runner's own process group."""
@@ -249,13 +320,35 @@ class RecordFixturePidsTests(unittest.TestCase):
 
     def test_a_probed_block_ends_quietly(self) -> None:
         with (
-            mock.patch.object(lpg, "seen_gone", return_value=True),
+            mock.patch.object(lpg, "require_recorded_pid", return_value=4242),
+            mock.patch.object(lpg, "is_running", return_value=False),
             mock.patch.object(os, "kill") as kill,
         ):
             with lpg.record_fixture_pids() as pids:
                 pids.probe_exits()
         self.assertTrue(pids.child_gone and pids.grandchild_gone)
         kill.assert_not_called()
+
+    def test_probe_exits_polls_child_and_grandchild_under_one_shared_deadline(
+        self,
+    ) -> None:
+        # L24: two live survivors share one REAP_DEADLINE_SECONDS window instead of 2x.
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "child.pid"
+            grandchild = Path(tmp) / "grandchild.pid"
+            _write_pid(child, "4242")
+            _write_pid(grandchild, "4243")
+            pids = lpg.FixturePids(child, grandchild)
+            with (
+                mock.patch.object(lpg, "REAP_DEADLINE_SECONDS", 0.25),
+                mock.patch.object(lpg, "is_running", return_value=True),
+            ):
+                started = time.monotonic()
+                pids.probe_exits()
+                elapsed = time.monotonic() - started
+            self.assertFalse(pids.child_gone)
+            self.assertFalse(pids.grandchild_gone)
+            self.assertLess(elapsed, 0.45)
 
     def test_an_error_in_the_block_propagates_unchanged(self) -> None:
         with self.assertRaises(KeyError):

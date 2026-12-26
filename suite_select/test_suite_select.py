@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -159,6 +160,13 @@ class TestDeclaresSplit(unittest.TestCase):
         """Source holding a NUL byte is unparseable too, and also falls back."""
         self.assertFalse(suite_select.declares_split("SPLIT_SUITE_BY_FILE = True\0\n"))
 
+    def test_deep_nesting_recursion_error(self) -> None:
+        """Deeply nested source that triggers RecursionError falls back cleanly."""
+        with mock.patch.object(suite_select.ast, "parse", side_effect=RecursionError):
+            self.assertFalse(
+                suite_select.declares_split("SPLIT_SUITE_BY_FILE = True\n")
+            )
+
 
 class TestTaskSelections(unittest.TestCase):
     """The task list: the guards first, then every grouped file once, sorted."""
@@ -242,6 +250,9 @@ class TestSelection(unittest.TestCase):
             "test_*.py",
             "test_?.py",
             "test_[ab].py",
+            "test_.py",
+            "test_a-b.py",
+            "test_a b.py",
         ):
             with self.subTest(value=value):
                 env = {suite_select.SELECT_ENV: value}
@@ -280,6 +291,20 @@ class TestSelection(unittest.TestCase):
                 self.assertNotIn(metacharacter, result)
 
 
+def _touch(path: Path, text: str = "") -> Path:
+    """Create *path* (and any missing parents) holding *text*."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
+
+
+def _fold_dir(suite_dir: Path, environ: dict[str, str]) -> unittest.TestSuite:
+    """Run ``fold_selected`` with an empty standard suite and fresh loader."""
+    return suite_select.fold_selected(
+        unittest.TestSuite(), unittest.TestLoader(), suite_dir, environ
+    )
+
+
 def _ids(suite: unittest.TestSuite) -> set[str]:
     """Collect every test id in a (possibly nested) suite into a flat set."""
     found: set[str] = set()
@@ -306,7 +331,7 @@ class TestFoldSelected(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Write the two-file fixture suite dir once; discovery imports each module once."""
+        """Write the three-file fixture suite dir once; discovery imports each module once."""
         cls._tmp = tempfile.TemporaryDirectory()
         cls.suite_dir = Path(cls._tmp.name)
         for name, text in _FIXTURES.items():
@@ -373,6 +398,30 @@ class TestFoldSelected(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             self._fold(env)
         self.assertIn("test_no_such_file.py", str(raised.exception))
+        self.assertIn(repr(self.suite_dir), str(raised.exception))
+
+    def test_symlinked_suite_file_is_refused(self) -> None:
+        """M51: a symlinked test_*.py file is refused rather than imported."""
+        if sys.platform == "win32":  # pragma: only-on win32
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = _touch(Path(tmp, "outside.py"), "raise AssertionError\n")
+            suite_dir = Path(tmp, "tests")
+            suite_dir.mkdir()
+            (suite_dir / "test_link.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                _fold_dir(suite_dir, {suite_select.SELECT_ENV: "test_link.py"})
+
+    def test_package_subdirs_refused_when_selection_is_set(self) -> None:
+        """Splitting a suite dir with package subdirs raises loudly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            suite_dir = Path(tmp)
+            _touch(suite_dir / "test_one.py")
+            _touch(suite_dir / "subpkg" / "__init__.py")
+            for value in (suite_select.GUARDS_ONLY, "test_one.py"):
+                with self.subTest(value=value), self.assertRaises(ValueError) as raised:
+                    _fold_dir(suite_dir, {suite_select.SELECT_ENV: value})
+                self.assertIn("subpkg", str(raised.exception))
 
     def test_directory_named_like_a_file_is_loud(self) -> None:
         """A directory is not a grouped file."""
@@ -392,12 +441,9 @@ class TestFoldSelected(unittest.TestCase):
         ``test_pa.py`` exists, while discovery's case-sensitive pattern then loads nothing.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "test_pa.py").write_text("", encoding="utf-8", newline="\n")
-            env = {suite_select.SELECT_ENV: "test_PA.py"}
+            _touch(Path(tmp, "test_pa.py"))
             with self.assertRaises(ValueError):
-                suite_select.fold_selected(
-                    unittest.TestSuite(), unittest.TestLoader(), Path(tmp), env
-                )
+                _fold_dir(Path(tmp), {suite_select.SELECT_ENV: "test_PA.py"})
 
     def test_malformed_selection_is_loud(self) -> None:
         """The fold reads through ``selection``, so a path value raises too."""
@@ -414,23 +460,17 @@ class TestPackageSubdirs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for package in ("zeta", "alpha", "alpha/inner"):
-                (root / package).mkdir()
-                (root / package / "__init__.py").write_text(
-                    "", encoding="utf-8", newline="\n"
-                )
+                _touch(root / package / "__init__.py")
             (root / "fixture_extension").mkdir()
-            (root / "test_a.py").write_text("", encoding="utf-8", newline="\n")
-            (root / "__init__.py").write_text("", encoding="utf-8", newline="\n")
+            _touch(root / "test_a.py")
+            _touch(root / "__init__.py")
             self.assertEqual(suite_select.package_subdirs(root), ["alpha", "zeta"])
 
     def test_dir_without_init_is_not_a_package(self) -> None:
         """A data dir such as browser_pass's ``tests/fixture_extension`` is not a package."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "fixture_extension").mkdir()
-            (root / "fixture_extension" / "manifest.json").write_text(
-                "{}", encoding="utf-8", newline="\n"
-            )
+            _touch(root / "fixture_extension" / "manifest.json", "{}")
             self.assertEqual(suite_select.package_subdirs(root), [])
 
     def test_init_that_is_a_directory_does_not_count(self) -> None:
@@ -439,6 +479,18 @@ class TestPackageSubdirs(unittest.TestCase):
             root = Path(tmp)
             (root / "odd" / "__init__.py").mkdir(parents=True)
             self.assertEqual(suite_select.package_subdirs(root), [])
+
+    def test_symlinked_subdir_or_init_does_not_count(self) -> None:
+        """M51: symlinked subdirectories and symlinked ``__init__.py`` are ignored."""
+        if sys.platform == "win32":  # pragma: only-on win32
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_init = _touch(Path(tmp, "outside_pkg", "__init__.py"))
+            suite_dir = Path(tmp, "tests")
+            (suite_dir / "linked_init_pkg").mkdir(parents=True)
+            (suite_dir / "linked_pkg").symlink_to(outside_init.parent)
+            (suite_dir / "linked_init_pkg" / "__init__.py").symlink_to(outside_init)
+            self.assertEqual(suite_select.package_subdirs(suite_dir), [])
 
 
 if __name__ == "__main__":

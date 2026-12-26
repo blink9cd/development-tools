@@ -22,12 +22,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import _fixtures as fx
+import _launcher_fixtures as lf
 
 import backup_launchd as bl
 import launchd_agent
 import os_schedule_gen
 from backup_proc import NOT_STARTED_RC, TIMEOUT_RC
-from backup_status import AGENT_ABSENT, AGENT_LOADED, AGENT_UNKNOWN
+from backup_status import AGENT_ABSENT, AGENT_LOADED, AGENT_TIMED_OUT, AGENT_UNKNOWN
 
 # launchd_agent's own scripted launchctl, from the tests/ folder beside the module, so these
 # tests fake launchd exactly as the library's own suites do rather than through a copy.
@@ -141,6 +142,39 @@ class LaunchdTests(unittest.TestCase):
         logs = os_schedule_gen.logs_dir(self.spec.state_base)
         self.assertEqual(Path(plist["StandardErrorPath"]).parent, logs)
 
+    def _keg_plan(self, launcher: "str | None") -> "tuple[Path, Path, str]":
+        """A formula's keg, its opt link, and the dry-run plan of an install from the keg."""
+        prefix = self.home.resolve()
+        keg = prefix / "Cellar" / "backup" / "1.0.0"
+        keg.mkdir(parents=True)
+        opt = prefix / "opt" / "backup"
+        opt.parent.mkdir()
+        opt.symlink_to(keg, target_is_directory=True)
+        spec = replace(
+            self.spec,
+            python=str(keg / "python"),
+            script=keg / "backup.py",
+            launcher=launcher,
+        )
+        self.assertEqual(self._install(dry_run=True, spec=spec), 0)
+        return keg, opt, self.out.getvalue()
+
+    def test_a_homebrew_install_stores_the_paths_an_upgrade_keeps(self) -> None:
+        keg, opt, plan = self._keg_plan(launcher=None)
+        self.assertIn(f"<string>{opt / 'python'}</string>", plan)
+        self.assertIn(f"<string>{opt / 'backup.py'}</string>", plan)
+        self.assertNotIn(str(keg), plan)
+
+    def test_the_launcher_form_keeps_the_paths_the_launcher_was_asked_about(
+        self,
+    ) -> None:
+        # The launcher matches its allowlist by exact path, so a respelling would miss it.
+        if lf.real_client_file() is None:
+            self.skipTest(lf.NO_CLIENT_HERE)
+        keg, opt, plan = self._keg_plan(launcher="/opt/fixture-launcher")
+        self.assertIn(f"<string>{keg / 'python'}</string>", plan)
+        self.assertNotIn(str(opt), plan)
+
     def _plist_with_fstab(self, fstab_text: str) -> "dict[str, str]":
         """The plist's environment for a spec whose fstab holds *fstab_text*."""
         fstab = self.home / "fstab"
@@ -188,7 +222,7 @@ class LaunchdTests(unittest.TestCase):
             "loaded": (LOADED, AGENT_LOADED),
             "absent": (ABSENT, AGENT_ABSENT),
             "error": (UNKNOWN, AGENT_UNKNOWN),
-            "timeout": (subprocess.TimeoutExpired("launchctl", 1.0), AGENT_UNKNOWN),
+            "timeout": (subprocess.TimeoutExpired("launchctl", 1.0), AGENT_TIMED_OUT),
             "cannot run": (OSError("no launchctl"), AGENT_UNKNOWN),
         }
         for name, (answer, expected) in answers.items():
@@ -220,10 +254,8 @@ class LaunchdTests(unittest.TestCase):
         ctl.sleep(0.5)
         self.assertEqual(slept, ["s"])
         states = [bl.agent_reading(ctl).state for _ in range(5)]
-        self.assertEqual(
-            states,
-            [AGENT_LOADED, AGENT_ABSENT, AGENT_UNKNOWN, AGENT_UNKNOWN, AGENT_UNKNOWN],
-        )
+        expected = [AGENT_LOADED, AGENT_ABSENT, AGENT_UNKNOWN]
+        self.assertEqual(states, [*expected, AGENT_TIMED_OUT, AGENT_UNKNOWN])
         bound = launchd_agent.LAUNCHCTL_TIMEOUT_S
         self.assertEqual(seen, [(PRINT, None, bound)] * 5)
 

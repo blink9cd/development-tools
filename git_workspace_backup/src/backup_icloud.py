@@ -11,8 +11,8 @@ measured rather than habit: Foundation answers both ubiquity keys for a missing 
 it does for a local file (success, with no value), so the keys alone would report a vanished
 snapshot as "not in iCloud", which status treats as healthy. A key read with no value is false.
 Only an answer of exactly one two-boolean entry per path is believed; a null entry, a non-zero
-exit (a timeout and a missing osascript included) or any other output is unreadable, never
-uploaded.
+exit (a missing osascript included) or any other output is unreadable, never uploaded. A query
+the runner stopped at its bound is timed out instead, which is no answer at all.
 """
 
 from __future__ import annotations
@@ -22,13 +22,23 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from backup_proc import END_OF_OPTIONS, OSASCRIPT, OSASCRIPT_TIMEOUT_S, RunCmd
+from backup_config import canonical_path, icloud_drive_root
+from backup_fs import ReadTimedOut
+from backup_json import apfs_name_key
+from backup_proc import (
+    END_OF_OPTIONS,
+    OSASCRIPT,
+    OSASCRIPT_TIMEOUT_S,
+    RunCmd,
+    ran_out,
+)
 
 UPLOAD_NONE = "none"
 UPLOAD_NOT_ICLOUD = "not-icloud"
 UPLOAD_UPLOADED = "uploaded"
 UPLOAD_PENDING = "pending"
 UPLOAD_UNREADABLE = "unreadable"
+UPLOAD_TIMED_OUT = "timed out"
 
 _LANGUAGE_OPTIONS = ("-l", "JavaScript")
 _JXA = """ObjC.import("Foundation");
@@ -67,12 +77,30 @@ class UploadState:
     uploaded: bool
 
 
+def in_icloud_drive(destination: Path, home: Path) -> bool:
+    """Whether *destination* is iCloud Drive's folder under *home*, or lies beneath it.
+
+    Component by component, so a sibling whose name merely starts with the folder's is outside
+    it. Both sides are resolved by backup_config's one rule, then compared as APFS compares
+    names, ignoring case and Unicode normalization form: a resolved path keeps the spelling it
+    was given, and an NFD spelling of an NFC home names the same folder. A wrong "inside" can
+    only turn a note into a problem, which is the safe direction. Not covered, in the unsafe
+    direction: a destination spelled through a firmlink, such as ``/System/Volumes/Data/...``,
+    which resolving does not map back, reads as outside: a note where a problem was due. A
+    destination written as ``~/...`` never takes that form.
+    """
+    root = [apfs_name_key(part) for part in icloud_drive_root(home).parts]
+    parts = [apfs_name_key(part) for part in canonical_path(destination).parts]
+    return parts[: len(root)] == root
+
+
 def read_upload_states(
     paths: Sequence[Path], *, run: RunCmd
 ) -> "tuple[UploadState, ...] | None":
     """One state per path, in order; None when osascript fails or answers unexpectedly.
 
-    No paths asks nothing and answers ``()``.
+    No paths asks nothing and answers ``()``. Raises ReadTimedOut when osascript is stopped at
+    OSASCRIPT_TIMEOUT_S.
     """
     if not paths:
         return ()
@@ -85,9 +113,17 @@ def read_upload_states(
         *(str(path) for path in paths),
     ]
     code, out, _ = run(argv, None, OSASCRIPT_TIMEOUT_S)
-    if code != 0:
-        return None
-    return parse_upload_states(out, len(paths))
+    if ran_out(code):
+        raise ReadTimedOut
+    return parse_upload_states(out, len(paths)) if code == 0 else None
+
+
+def read_upload(paths: Sequence[Path], *, run: RunCmd) -> str:
+    """The one word for *paths*, UPLOAD_TIMED_OUT when osascript ran out of time."""
+    try:
+        return summarize_upload(read_upload_states(paths, run=run))
+    except ReadTimedOut:
+        return UPLOAD_TIMED_OUT
 
 
 # fuzz-target

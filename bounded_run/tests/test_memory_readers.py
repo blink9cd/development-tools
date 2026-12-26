@@ -138,7 +138,7 @@ class LibprocReaderTests(unittest.TestCase):
 class LiveLibprocTests(unittest.TestCase):
     def test_reads_a_real_child_and_zero_once_it_is_reaped(self) -> None:
         bound = boundedrun_memory.memory_bound(1, "darwin")
-        assert bound is not None
+        assert bound is not None and bound.reader is not None
         reader = bound.reader
         child = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
         try:

@@ -24,8 +24,8 @@ from typing import Final
 _PRINT_FIELD: Final = re.compile(r"^\t(?P<key>[^\t=][^=]*?) = (?P<value>.*)$")
 #: A number at the start of a field's value, before any words (``78: EX_CONFIG``).
 _LEADING_NUMBER: Final = re.compile(r"^-?\d+")
-#: One ``"<label>" => <word>`` entry of ``launchctl print-disabled``.
-_DISABLED_ENTRY: Final = re.compile(r'^\s*"(?P<label>[^"]+)"\s*=>\s*(?P<value>\w+)\s*$')
+#: One ``"<label>" => <token>`` entry of ``launchctl print-disabled``.
+_DISABLED_ENTRY: Final = re.compile(r'^\s*"(?P<label>[^"]+)"\s*=>\s*(?P<value>\S+)\s*$')
 #: The words launchd has printed for a switch, across macOS releases, and what each means.
 _DISABLED_WORDS: Final = {
     "disabled": True,
@@ -154,6 +154,16 @@ def parse_disabled(text: str) -> dict[str, bool]:
         entry = _DISABLED_ENTRY.match(line)
         if entry and entry["value"] in _DISABLED_WORDS:
             found[entry["label"]] = _DISABLED_WORDS[entry["value"]]
+    return found
+
+
+def disabled_entry_value(text: str, label: str) -> str | None:
+    """The raw token ``launchctl print-disabled`` printed for *label*, or None if absent."""
+    found: str | None = None
+    for line in text.splitlines():
+        entry = _DISABLED_ENTRY.match(line)
+        if entry and entry["label"] == label:
+            found = entry["value"]
     return found
 
 

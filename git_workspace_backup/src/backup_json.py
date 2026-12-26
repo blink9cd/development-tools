@@ -94,9 +94,9 @@ def is_safe_relative_name(name: str) -> bool:
 def apfs_name_key(name: str) -> str:
     """*name* in one form for comparing as APFS does: NFC, casefolded, then NFC again.
 
-    APFS ignores case and Unicode normalization form by default, so two names equal here name
-    one file. Casefolding can leave a decomposed sequence, so the form is settled once more
-    after it.
+    Case-insensitive APFS ignores case and Unicode normalization form using full Unicode
+    case folding (so ``ß``, ``ẞ``, and ``ss`` collide on disk), so two names equal here
+    name one file. Casefolding can leave a decomposed sequence, so NFC is applied once more.
     """
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 

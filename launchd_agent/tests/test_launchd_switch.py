@@ -91,6 +91,11 @@ class IsDisabledTest(unittest.TestCase):
         with self.assertRaises(launchd_agent.LaunchdError):
             launchd_agent.is_disabled(fake.ctl(), LABEL)
 
+    def test_raises_on_unrecognized_state_for_queried_label(self) -> None:
+        fake = FakeLaunchctl(self).expect(PRINT_DISABLED, disabled_listing("maybe"))
+        with self.assertRaisesRegex(launchd_agent.LaunchdError, "unrecognized"):
+            launchd_agent.is_disabled(fake.ctl(), LABEL)
+
     def test_refuses_a_bad_label_before_launchctl_runs(self) -> None:
         fake = FakeLaunchctl(self)
         with self.assertRaises(ValueError):
@@ -229,6 +234,48 @@ class EnableAgentTest(unittest.TestCase):
             )
         self.assertEqual([], fake.calls)
 
+    def test_refuses_a_symlinked_plist(self) -> None:
+        target = self.plist_path.with_name("real.plist")
+        self.plist_path.replace(target)
+        self.plist_path.symlink_to(target)
+        fake = FakeLaunchctl(self)
+        with self.assertRaises(launchd_agent.LaunchdError):
+            launchd_agent.enable_agent(
+                fake.ctl(), label=LABEL, plist_path=self.plist_path
+            )
+        self.assertEqual([], fake.calls)
+
+    def test_raises_on_unknown_state_without_bootstrapping(self) -> None:
+        fake = (
+            FakeLaunchctl(self)
+            .expect(ENABLE, OK)
+            .expect(PRINT, (5, "", "Input/output error\n"))
+        )
+        with self.assertRaisesRegex(launchd_agent.LaunchdError, "unknown"):
+            launchd_agent.enable_agent(
+                fake.ctl(), label=LABEL, plist_path=self.plist_path, deadline_s=1.0
+            )
+        self.assertEqual([ENABLE, PRINT], fake.calls)
+
+    def test_attaches_bootstrap_failure_when_wait_for_loaded_fails(self) -> None:
+        fake = (
+            FakeLaunchctl(self)
+            .expect(ENABLE, OK)
+            .expect(PRINT, ABSENT)
+            .expect(
+                self.bootstrap, (5, "", "Bootstrap failed: 5: Input/output error\n")
+            )
+            .expect(PRINT, ABSENT)
+        )
+        with self.assertRaisesRegex(
+            launchd_agent.LaunchdError,
+            r"still absent after 0 s; launchctl bootstrap failed \(exit 5\): "
+            r"Bootstrap failed: 5: Input/output error",
+        ):
+            launchd_agent.enable_agent(
+                fake.ctl(), label=LABEL, plist_path=self.plist_path, deadline_s=0.0
+            )
+
 
 class DailyAtTest(unittest.TestCase):
     """A config's ``"HH:MM"`` as the plist's StartCalendarInterval."""
@@ -323,7 +370,7 @@ class InstalledPlistTest(unittest.TestCase):
                     path.write_bytes(b"bplist00")
                     with (
                         mock.patch.object(
-                            launchd_agent.plistlib, "load", side_effect=error
+                            launchd_agent.plistlib, "loads", side_effect=error
                         ),
                         self.assertRaisesRegex(
                             launchd_agent.LaunchdError, "unreadable"
@@ -331,6 +378,22 @@ class InstalledPlistTest(unittest.TestCase):
                     ):
                         launchd_agent.installed_plist(path)
                 self.assertIs(caught.exception.__cause__, error)
+
+    def test_refuses_a_symlinked_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "real.plist"
+            target.write_bytes(plistlib.dumps({"Label": LABEL}))
+            link = Path(folder) / "link.plist"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(launchd_agent.LaunchdError, "unreadable"):
+                launchd_agent.installed_plist(link)
+
+    def test_refuses_an_oversized_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "big.plist"
+            path.write_bytes(b"a" * (launchd_agent._MAX_PLIST_BYTES + 1))
+            with self.assertRaisesRegex(launchd_agent.LaunchdError, "unreadable"):
+                launchd_agent.installed_plist(path)
 
 
 if __name__ == "__main__":

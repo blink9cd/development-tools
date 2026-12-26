@@ -399,6 +399,23 @@ class ZipTests(unittest.TestCase):
             archived == content, "the archived member differs from its file"
         )
 
+    def test_write_zip_streams_members_without_calling_writestr(self) -> None:
+        payload = _non_repeating_bytes(256 * 1024 + 17)
+        (self.home / "stream.bin").write_bytes(payload)
+        with mock.patch.object(
+            zipfile.ZipFile,
+            "writestr",
+            side_effect=AssertionError("must stream via open(), not writestr()"),
+        ):
+            result = self._write(bz.ZipSource("home", self.home, ("stream.bin",)))
+        self.assertEqual(result.failed, ())
+        self.assertEqual(
+            [(m.name, m.size, m.sha256) for m in result.members],
+            [("home/stream.bin", len(payload), hashlib.sha256(payload).hexdigest())],
+        )
+        with zipfile.ZipFile(self.out) as archive:
+            self.assertTrue(archive.read("home/stream.bin") == payload)
+
     def test_a_middle_directory_swapped_for_a_symlink_after_the_walk_is_never_followed(
         self,
     ) -> None:

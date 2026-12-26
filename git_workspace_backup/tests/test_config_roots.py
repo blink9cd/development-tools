@@ -152,6 +152,68 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(bc.ConfigError):
             self._load("[tool.workspace_backup\n")
 
+    def test_standalone_config_loads_without_pyproject(self) -> None:
+        """Non-Python repos can use .workspace-backup.toml instead of pyproject.toml."""
+        home = self.root / "fixture-home"
+        standalone = self.root / bc.STANDALONE_CONFIG
+        standalone.write_text(
+            'destination = "~/backup-standalone"\n'
+            "keep = 5\n"
+            'extras = [".notes"]\n'
+            'regenerable = ["dist"]\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        config = bc.load_config(self.root, home=home)
+        self.assertEqual(
+            config,
+            bc.BackupConfig(
+                pyproject=standalone,
+                destination=home / "backup-standalone",
+                keep=5,
+                extras=(".notes",),
+                regenerable=("dist",),
+                claude_files=(),
+                home_files=(),
+            ),
+        )
+
+    def test_standalone_config_takes_precedence_over_pyproject(self) -> None:
+        (self.root / "pyproject.toml").write_text(
+            f"[tool.workspace_backup]\ndestination = '{self.root}/from-pyproject'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        standalone = self.root / bc.STANDALONE_CONFIG
+        standalone.write_text(
+            f'destination = "{self.root}/from-standalone"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        config = bc.load_config(self.root, home=HOME)
+        self.assertEqual(config.pyproject, standalone)
+        self.assertEqual(config.destination, self.root / "from-standalone")
+
+    def test_malformed_empty_or_unreadable_standalone_config_is_an_error(self) -> None:
+        standalone = self.root / bc.STANDALONE_CONFIG
+        standalone.write_text("destination = [\n", encoding="utf-8", newline="\n")
+        with self.assertRaises(bc.ConfigError):
+            bc.load_config(self.root, home=HOME)
+        standalone.write_text("", encoding="utf-8", newline="\n")
+        with self.assertRaisesRegex(bc.ConfigError, "empty"):
+            bc.load_config(self.root, home=HOME)
+
+        def fail_read(path: Path) -> str:
+            raise OSError("permission denied")
+
+        with self.assertRaisesRegex(bc.ConfigError, "permission denied"):
+            bc.load_config(
+                self.root,
+                home=HOME,
+                is_file=lambda p: p == standalone,
+                read_text=fail_read,
+            )
+
     def test_every_shape_violation_is_an_error_naming_its_key(self) -> None:
         # Keyed by the key each message must name. The entries after "parent entry" are
         # refused by the manifest's name predicate, which a normalizing path rule would

@@ -4,8 +4,9 @@
 These are tested directly rather than only through the public entry points because
 each one owns a distinct decision that fails silently when wrong: the real seams pin
 the UTF-8 decode, the validator pins that a wrong-shaped value stops the gate, and
-the table/list extractors pin that every wrong shape on the way down degrades to
-empty rather than raising. Reaching them through the walk alone would leave several
+the table/list extractors pin that absent tables yield empty while wrong-shaped
+``[tool]`` or ``[tool.<name>]`` entries fail closed with :class:`ConfigError`.
+Reaching them through the walk alone would leave several
 of those branches provable only by inference.
 """
 
@@ -16,8 +17,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyproject_config as pc
-from _fixtures import TABLE as _TABLE
 from _fixtures import OTHER_TABLE as _OTHER_TABLE
+from _fixtures import TABLE as _TABLE
+from _fixtures import never_a_file as _never_a_file
+from _fixtures import unreadable as _unreadable
 
 
 class DefaultSeamsTest(unittest.TestCase):
@@ -88,16 +91,21 @@ class RequireStringListTest(unittest.TestCase):
 
 
 class ToolTableTest(unittest.TestCase):
-    """Extracting [tool.<name>] degrades to {} on every wrong shape."""
+    """Extracting [tool.<name>] returns {} when absent and fails closed on non-tables."""
 
     def test_data_not_a_dict(self) -> None:
         self.assertEqual(pc._tool_table(3, _TABLE), {})
 
-    def test_tool_not_a_dict(self) -> None:
-        self.assertEqual(pc._tool_table({"tool": 3}, _TABLE), {})
+    def test_tool_absent(self) -> None:
+        self.assertEqual(pc._tool_table({}, _TABLE), {})
 
-    def test_table_not_a_dict(self) -> None:
-        self.assertEqual(pc._tool_table({"tool": {_TABLE: 3}}, _TABLE), {})
+    def test_tool_not_a_dict_raises(self) -> None:
+        with self.assertRaises(pc.ConfigError):
+            pc._tool_table({"tool": 3}, _TABLE)
+
+    def test_table_not_a_dict_raises(self) -> None:
+        with self.assertRaises(pc.ConfigError):
+            pc._tool_table({"tool": {_TABLE: 3}}, _TABLE)
 
     def test_table_absent(self) -> None:
         self.assertEqual(
@@ -154,3 +162,72 @@ class ReasonTest(unittest.TestCase):
 
     def test_any_other_error_is_quoted_whole(self) -> None:
         self.assertEqual(pc._reason(ValueError("bad value")), "bad value")
+
+
+class MalformedTableAndOptionalReadTest(unittest.TestCase):
+    """Non-table [tool] / [tool.<name>] fail closed, and optional reads detect absence."""
+
+    def test_non_table_tool_raises_config_error(self) -> None:
+        base = Path("/proj").resolve()
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.read_tool_table(
+                Path("/proj"),
+                table=_TABLE,
+                is_file=lambda p: p == base / "pyproject.toml",
+                read_text=lambda _p: "tool = []\n",
+            )
+        self.assertIn("[tool]", str(caught.exception))
+
+    def test_non_table_tool_entry_raises_config_error(self) -> None:
+        base = Path("/proj").resolve()
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.read_tool_table(
+                Path("/proj"),
+                table="cli_doc_consistency",
+                is_file=lambda p: p == base / "pyproject.toml",
+                read_text=lambda _p: '[tool]\ncli_doc_consistency = "oops"\n',
+            )
+        self.assertIn("[tool.cli_doc_consistency]", str(caught.exception))
+
+    def test_read_path_lists_if_present_handles_missing_empty_and_populated(
+        self,
+    ) -> None:
+        base = Path("/proj").resolve()
+        self.assertIsNone(
+            pc.read_path_lists_if_present(
+                Path("/proj"),
+                table=_TABLE,
+                keys=("allow",),
+                is_file=_never_a_file,
+                read_text=_unreadable,
+            )
+        )
+        self.assertIsNone(
+            pc.read_path_lists_if_present(
+                Path("/proj"),
+                table=_TABLE,
+                keys=("allow",),
+                is_file=lambda p: p == base / "pyproject.toml",
+                read_text=lambda _p: f"[tool.{_OTHER_TABLE}]\nallow = []\n",
+            )
+        )
+        self.assertEqual(
+            pc.read_path_lists_if_present(
+                Path("/proj"),
+                table=_TABLE,
+                keys=("allow",),
+                is_file=lambda p: p == base / "pyproject.toml",
+                read_text=lambda _p: f"[tool.{_TABLE}]\n",
+            ),
+            {"allow": []},
+        )
+        self.assertEqual(
+            pc.read_path_lists_if_present(
+                Path("/proj"),
+                table=_TABLE,
+                keys=("allow",),
+                is_file=lambda p: p == base / "pyproject.toml",
+                read_text=lambda _p: f'[tool.{_TABLE}]\nallow = ["sub"]\n',
+            ),
+            {"allow": [(base / "sub").resolve()]},
+        )

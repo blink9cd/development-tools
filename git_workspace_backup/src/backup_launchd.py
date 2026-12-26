@@ -30,7 +30,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Final, TextIO
@@ -54,9 +54,9 @@ from backup_agent_args import (  # noqa: E402 - same bootstrap block
 )
 from backup_fs import make_private_dirs  # noqa: E402 - same
 from backup_launcher import launcher_program  # noqa: E402 - same
-from backup_proc import RunCmd  # noqa: E402 - same
+from backup_proc import RunCmd, ran_out  # noqa: E402 - same
 from backup_run import EXIT_OK, EXIT_UNRUNNABLE  # noqa: E402 - same bootstrap block
-from backup_status import AGENT_ABSENT, AGENT_LOADED, AGENT_UNKNOWN  # noqa: E402 - same
+import backup_status  # noqa: E402 - same bootstrap block
 from launchd_agent import AgentState, Launchctl, LaunchdError  # noqa: E402 - same
 
 #: The key launchd looks the agent up by, and so its plist's file name: the documented-contract
@@ -74,9 +74,9 @@ _BASE_PATH = ("/usr/bin", "/bin")
 #: launchd_agent's reading of the agent, as the state status judges.
 _STATUS_OF: Mapping[AgentState, str] = MappingProxyType(
     {
-        AgentState.LOADED: AGENT_LOADED,
-        AgentState.ABSENT: AGENT_ABSENT,
-        AgentState.UNKNOWN: AGENT_UNKNOWN,
+        AgentState.LOADED: backup_status.AGENT_LOADED,
+        AgentState.ABSENT: backup_status.AGENT_ABSENT,
+        AgentState.UNKNOWN: backup_status.AGENT_UNKNOWN,
     }
 )
 #: The plist key naming the file launchd sends the agent's stderr to.
@@ -235,15 +235,16 @@ def host_launchctl(run: RunCmd, uid: int, waiter: Waiter) -> Launchctl:
     """The ``Launchctl`` launchd_agent is handed: the tool's *run*, *uid* and *waiter*.
 
     Each call goes through *run*, in no particular folder, so a test's runner, which refuses
-    any launchctl it has not routed, holds for launchd as for every other command. The real
-    runner never raises for a timeout or a launchctl that cannot start; it answers 124 or
-    127, which launchd_agent reads as unknown on a print, the verdict its own would give.
+    any launchctl it has not routed, holds for launchd as for every other command. A runner's
+    timeout is raised again as launchd_agent expects it, so a late answer is never a refusal.
     """
 
     def run_launchctl(
         argv: Sequence[str], timeout: float
     ) -> "subprocess.CompletedProcess[str]":
         code, stdout, stderr = run(argv, None, timeout)
+        if ran_out(code):
+            raise subprocess.TimeoutExpired(list(argv), timeout)
         return subprocess.CompletedProcess(list(argv), code, stdout, stderr)
 
     return Launchctl(run=run_launchctl, uid=uid, clock=waiter.clock, sleep=waiter.sleep)
@@ -264,7 +265,7 @@ def installed_agent_reading(home: Path, ctl: Launchctl) -> AgentReading:
     now, so launchd is not asked.
     """
     if not plist_path(home).exists():
-        return AgentReading(AGENT_ABSENT)
+        return AgentReading(backup_status.AGENT_ABSENT)
     return agent_reading(ctl)
 
 
@@ -277,7 +278,9 @@ def agent_reading(ctl: Launchctl) -> AgentReading:
     reading = launchd_agent.print_service(ctl, LABEL)
     flagged = launchd_agent.lwcr_needs_attention(reading)
     problems = (launchd_agent.LWCR_CDHASH_REASON,) if flagged else ()
-    return AgentReading(_STATUS_OF[reading.state], problems)
+    late = reading.timed_out
+    state = backup_status.AGENT_TIMED_OUT if late else _STATUS_OF[reading.state]
+    return AgentReading(state, problems)
 
 
 def install(
@@ -298,6 +301,14 @@ def install(
     problem = _spec_problem(spec)
     if problem is not None:
         return _fail(err, problem)
+    # Through a Homebrew formula's opt link, since an upgrade removes the versioned folder.
+    # A launcher was asked about these exact paths, so its form keeps them.
+    if spec.launcher is None:
+        spec = replace(
+            spec,
+            python=str(launchd_agent.stable_path(Path(spec.python))),
+            script=launchd_agent.stable_path(spec.script),
+        )
     data = render_plist(spec)
     target = plist_path(spec.home)
     if dry_run:

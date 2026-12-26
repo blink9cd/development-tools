@@ -81,6 +81,67 @@ class CreationModeTest(Scratch):
         )
         self.assertEqual(modes, [PLAIN])
 
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def test_preserve_does_not_copy_mode_from_a_symlink_target(self) -> None:
+        # H23: _existing_mode must use lstat and return None for symlinks/non-regular
+        # files rather than copying the symlink target's permission bits.
+        real = self.folder / "secret.sh"
+        real.write_bytes(b"secret\n")
+        real.chmod(0o777)
+        link = self.folder / "link.txt"
+        link.symlink_to(real)
+        self.assertIsNone(atomic_write._existing_mode(link))
+
+    def test_existing_mode_masks_special_bits_and_ignores_directories(self) -> None:
+        folder = self.folder / "subdir"
+        folder.mkdir()
+        self.assertIsNone(atomic_write._existing_mode(folder))
+        fake_stat = mock.MagicMock(st_mode=stat.S_IFREG | 0o4755, st_file_attributes=0)
+        with mock.patch.object(Path, "lstat", return_value=fake_stat):
+            self.assertEqual(atomic_write._existing_mode(self.folder / "suid"), 0o755)
+
+    def test_replace_bytes_closes_descriptor_when_fdopen_fails(self) -> None:
+        # If os.fdopen fails before returning a handle, descriptor must still be
+        # closed before the staging file is unlinked.
+        closed: list[int] = []
+        opened: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def tracking_open(path: Path, flags: int, mode: int = 0o777) -> int:
+            fd = real_open(path, flags, mode)
+            opened.append(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)
+
+        target = self.folder / "fdopen-fail.txt"
+        for exc in (OSError("fdopen failed"), KeyboardInterrupt()):
+            opened.clear()
+            closed.clear()
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(atomic_write.os, "open", tracking_open),
+                mock.patch.object(atomic_write.os, "close", tracking_close),
+                mock.patch.object(atomic_write.os, "fdopen", side_effect=exc),
+                self.assertRaises(type(exc)),
+            ):
+                atomic_write.replace_bytes(target, b"data\n")
+            self.assertEqual(closed, opened)
+            self.assertEqual(self.leftovers(), [])
+
+    def test_staging_name_caps_long_ascii_and_utf8_target_names(self) -> None:
+        # L22: long target names must be bounded so affixes never exceed 255 bytes.
+        long_ascii = "a" * 250
+        long_utf8 = "\u00e9" * 150
+        for target_name in (long_ascii, long_utf8):
+            with self.subTest(length=len(target_name)):
+                staged = atomic_write.staging_name(target_name, "0123456789abcdef")
+                self.assertLessEqual(len(staged.encode("utf-8")), 255)
+                self.assertTrue(staged.endswith(atomic_write.STAGING_SUFFIX))
+
 
 @unittest.skipIf(os.name == "nt", "POSIX mode bits are not meaningful on NTFS")
 class ModeOnDiskTest(Scratch):

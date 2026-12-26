@@ -206,6 +206,72 @@ class UnresolvableEntryTest(unittest.TestCase):
         self.assertNotIn(str(_BASE), str(caught.exception))
         self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
 
+    def test_an_absolute_entry_is_a_config_error(self) -> None:
+        """Absolute entries are rejected without quoting the path."""
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.read_path_lists(
+                _BASE / "a",
+                table=_TABLE,
+                keys=("allow",),
+                is_file=_only_the_pyproject,
+                read_text=lambda _p: (
+                    f'[tool.{_TABLE}]\nallow = ["ok", "/etc/passwd"]\n'
+                ),
+            )
+        message = str(caught.exception)
+        self.assertIn(f"[tool.{_TABLE}] allow", message)
+        self.assertIn("entry (number 2)", message)
+        self.assertIn("relative to the pyproject directory", message)
+        self.assertNotIn("/etc/passwd", message)
+
+    def test_parent_traversal_escaping_base_is_a_config_error(self) -> None:
+        """A relative entry that escapes the pyproject directory is rejected by default."""
+        with self.assertRaises(pc.ConfigError) as caught:
+            pc.read_path_lists(
+                _BASE,
+                table=_TABLE,
+                keys=("allow",),
+                is_file=_only_the_pyproject,
+                read_text=lambda _p: f'[tool.{_TABLE}]\nallow = ["../outside"]\n',
+            )
+        message = str(caught.exception)
+        self.assertIn("entry (number 1)", message)
+        self.assertIn("escapes the pyproject directory", message)
+        self.assertNotIn("outside", message)
+
+    def test_parent_traversal_staying_inside_base_is_allowed(self) -> None:
+        lists = pc.read_path_lists(
+            _BASE,
+            table=_TABLE,
+            keys=("allow",),
+            is_file=_only_the_pyproject,
+            read_text=lambda _p: f'[tool.{_TABLE}]\nallow = ["sub/../ok"]\n',
+        )
+        self.assertEqual(lists["allow"], [(_BASE / "ok").resolve()])
+
+    def test_allow_outside_base_permits_parent_traversal_but_not_absolute_paths(
+        self,
+    ) -> None:
+        """Callers that legitimately reference sibling trees opt in explicitly."""
+        lists = pc.read_path_lists(
+            _BASE,
+            table=_TABLE,
+            keys=("allow",),
+            is_file=_only_the_pyproject,
+            read_text=lambda _p: f'[tool.{_TABLE}]\nallow = ["../sibling"]\n',
+            allow_outside_base=True,
+        )
+        self.assertEqual(lists["allow"], [(_BASE / "../sibling").resolve()])
+        with self.assertRaises(pc.ConfigError):
+            pc.read_path_lists(
+                _BASE,
+                table=_TABLE,
+                keys=("allow",),
+                is_file=_only_the_pyproject,
+                read_text=lambda _p: f'[tool.{_TABLE}]\nallow = ["/etc/passwd"]\n',
+                allow_outside_base=True,
+            )
+
 
 class UnresolvableTargetTest(unittest.TestCase):
     """A target the walk cannot resolve finds no config it could trust."""
@@ -296,3 +362,132 @@ class RealDamagedFileTest(unittest.TestCase):
             pyproject.write_bytes(b'[tool.widget_gate]\nallow = ["a\x00b"]\n')
             message = self._raised(pyproject)
         self.assertTrue(message.startswith("cannot read or parse pyproject.toml:"))
+
+
+class WalkBoundsTest(unittest.TestCase):
+    """Upward walks stay inside the enclosing repo and never adopt world-writable parents."""
+
+    def test_walk_stops_at_enclosing_git_root_and_ignores_parent_pyproject(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            (outer / "pyproject.toml").write_text(
+                f'[tool.{_TABLE}]\nallow = ["outer"]\n', encoding="utf-8", newline="\n"
+            )
+            repo = outer / "repo"
+            sub = repo / "pkg"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            self.assertIsNone(pc.nearest(sub, is_file=pc.default_is_file))
+            self.assertIsNone(
+                pc.read_tool_table(
+                    sub,
+                    table=_TABLE,
+                    is_file=pc.default_is_file,
+                    read_text=pc.default_read_text,
+                )
+            )
+            self.assertEqual(
+                pc.read_path_lists(
+                    sub,
+                    table=_TABLE,
+                    keys=("allow",),
+                    is_file=pc.default_is_file,
+                    read_text=pc.default_read_text,
+                ),
+                {"allow": []},
+            )
+
+    def test_walk_reads_pyproject_at_the_git_root_itself(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            sub = repo / "pkg"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            pyproject = repo / "pyproject.toml"
+            pyproject.write_text(
+                f'[tool.{_TABLE}]\nallow = ["kept"]\n', encoding="utf-8", newline="\n"
+            )
+            self.assertEqual(pc.nearest(sub, is_file=pc.default_is_file), pyproject)
+
+    def test_walk_works_in_temp_dir_without_git(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+            pyproject = root / "pyproject.toml"
+            pyproject.write_text(
+                f'[tool.{_TABLE}]\nallow = ["ok"]\n', encoding="utf-8", newline="\n"
+            )
+            self.assertEqual(pc.nearest(sub, is_file=pc.default_is_file), pyproject)
+
+    def test_explicit_stop_bounds_nearest_and_readers(self) -> None:
+        root = Path("/proj").resolve()
+        sub = root / "a" / "b"
+        present = {root / "pyproject.toml"}
+        self.assertIsNone(
+            pc.nearest(sub, stop=root / "a", is_file=present.__contains__)
+        )
+        self.assertEqual(
+            pc.nearest(sub, stop=root, is_file=present.__contains__),
+            root / "pyproject.toml",
+        )
+        self.assertIsNone(
+            pc.nearest(Path("/elsewhere"), stop=root, is_file=present.__contains__)
+        )
+
+    def test_fake_seam_ignores_real_git_root_on_disk(self) -> None:
+        with TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            repo = outer / "repo"
+            sub = repo / "pkg"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            present = {outer / "pyproject.toml"}
+            self.assertEqual(
+                pc.nearest(sub, is_file=present.__contains__),
+                outer / "pyproject.toml",
+            )
+
+    def test_world_writable_ancestor_is_skipped_on_posix(self) -> None:
+        import stat
+
+        with TemporaryDirectory() as tmp:
+            shared = Path(tmp).resolve() / "shared"
+            child = shared / "untracked"
+            child.mkdir(parents=True)
+            pyproject = shared / "pyproject.toml"
+            pyproject.write_text(
+                f'[tool.{_TABLE}]\nallow = ["bad"]\n', encoding="utf-8", newline="\n"
+            )
+            shared.chmod(0o777)
+
+            # `Path.stat` passes `follow_symlinks` by name on some versions (3.12 does).
+            def fake_stat(path: Path, *, follow_symlinks: bool = True) -> mock.Mock:
+                if path == pyproject:
+                    return mock.Mock(st_mode=stat.S_IFREG | 0o600)
+                if path == shared:
+                    return mock.Mock(st_mode=stat.S_IFDIR | 0o777)
+                return mock.Mock(st_mode=stat.S_IFDIR | 0o700)
+
+            try:
+                if os.name == "posix":
+                    self.assertIsNone(pc.nearest(child, is_file=pc.default_is_file))
+                with (
+                    mock.patch.object(pc.os, "name", "posix"),
+                    mock.patch.object(pc.os, "stat", side_effect=fake_stat),
+                ):
+                    self.assertIsNone(pc.nearest(child, is_file=pc.default_is_file))
+                with (
+                    mock.patch.object(pc.os, "name", "posix"),
+                    mock.patch.object(pc.os, "stat", side_effect=OSError("boom")),
+                ):
+                    self.assertFalse(pc._is_world_writable(shared))
+                with mock.patch.object(pc.os, "name", "nt"):
+                    self.assertEqual(
+                        pc.nearest(child, is_file=pc.default_is_file),
+                        pyproject,
+                    )
+            finally:
+                shared.chmod(0o700)

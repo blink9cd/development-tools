@@ -52,6 +52,7 @@ from typing import NamedTuple
 
 import boundedrun_live
 import boundedrun_memory
+import boundedrun_spawn
 from boundedrun_drain import KILL_GRACE_SECONDS as KILL_GRACE_SECONDS
 from boundedrun_drain import KillTreeFn
 
@@ -77,6 +78,9 @@ class StreamSpawn(NamedTuple):
     creationflags: int
     contain: Callable[[subprocess.Popen[bytes]], None]
     release: Callable[[int], None]
+    win_watchdog: (
+        Callable[[subprocess.Popen[bytes]], boundedrun_memory.Watchdog] | None
+    ) = None
 
 
 def _started(target: Callable[[], None], name: str) -> threading.Thread:
@@ -116,7 +120,8 @@ class BoundedStream:
         self._kill_lock = threading.Lock()
         self._guard: threading.Thread | None = None
         self._drain: threading.Thread | None = None
-        self._watchdog: boundedrun_memory.MemoryWatchdog | None = None
+        self._watchdog: boundedrun_memory.Watchdog | None = None
+        self._tail_lock = threading.Lock()
         self._tail = bytearray()
         self._timed_out = False
         self._unreaped = False
@@ -131,7 +136,8 @@ class BoundedStream:
     @property
     def stderr(self) -> bytes:
         """The tail of what the child wrote to stderr, so far."""
-        return bytes(self._tail)
+        with self._tail_lock:
+            return bytes(self._tail)
 
     def read(self, size: int) -> bytes:
         """Up to *size* bytes of stdout, blocking until that many or EOF; ``b""`` at the end.
@@ -167,7 +173,7 @@ class BoundedStream:
         proc: subprocess.Popen[bytes] | None = None
         try:
             proc = subprocess.Popen(
-                self._argv,
+                boundedrun_spawn.resolve_argv(self._argv, self._spawn.env),
                 cwd=self._spawn.cwd,
                 env=self._spawn.env,
                 # Never the caller's stdin: a child reading it would eat the caller's own.
@@ -210,15 +216,20 @@ class BoundedStream:
     def _start_watchers(self, proc: subprocess.Popen[bytes]) -> None:
         """Start the memory watchdog, if bounded, then the stderr drain and the deadline."""
         self._deadline = time.monotonic() + self._timeout
-        if self._memory is not None:  # pragma: only-on posix
-            watchdog = boundedrun_memory.MemoryWatchdog(
-                proc.pid,
-                self._memory.limit,
-                self._memory.reader,
-                self._kill_tree_fn,
-                unreaped=lambda: proc.returncode is None,
-                observer=self._memory.observer,
-            )
+        if self._memory is not None:
+            watchdog: boundedrun_memory.Watchdog
+            if self._memory.reader is not None:  # pragma: only-on posix
+                watchdog = boundedrun_memory.MemoryWatchdog(
+                    proc.pid,
+                    self._memory.limit,
+                    self._memory.reader,
+                    self._kill_tree_fn,
+                    unreaped=lambda: proc.returncode is None,
+                    observer=self._memory.observer,
+                )
+            else:  # pragma: only-on win32
+                assert self._spawn.win_watchdog is not None
+                watchdog = self._spawn.win_watchdog(proc)
             watchdog.start()
             self._watchdog = watchdog
         self._drain = _started(self._read_stderr, "bounded_run stream stderr")
@@ -230,8 +241,9 @@ class BoundedStream:
         assert pipe is not None  # set by stderr=PIPE in __enter__
         with pipe:
             while chunk := pipe.read(_READ_BYTES):
-                self._tail += chunk
-                del self._tail[:-STDERR_TAIL_BYTES]
+                with self._tail_lock:
+                    self._tail += chunk
+                    del self._tail[:-STDERR_TAIL_BYTES]
 
     def _remaining(self) -> float:
         """Seconds left before the deadline, never below 0."""
@@ -268,7 +280,7 @@ class BoundedStream:
 
     def _stop_watchdog(self) -> None:
         """Stop the memory watchdog, if bounded, so no kill of its begins after this returns."""
-        if self._watchdog is not None:  # pragma: only-on posix
+        if self._watchdog is not None:
             self._watchdog.stop()
 
     def _kill(self, proc: subprocess.Popen[bytes]) -> None:
@@ -354,7 +366,7 @@ class BoundedStream:
         as the reap frees the pid (``MemoryWatchdog``).
         """
         watchdog = self._watchdog
-        if watchdog is not None:  # pragma: only-on posix
+        if watchdog is not None:
             while True:
                 with watchdog.kills_held():
                     if proc.poll() is not None:
@@ -409,9 +421,7 @@ class BoundedStream:
         A tree kill that raised on an early leave is raised itself: it killed the child alone,
         so a descendant may have survived it, and the caller must know.
         """
-        if (
-            self._watchdog is not None and self._memory is not None
-        ):  # pragma: only-on posix
+        if self._watchdog is not None and self._memory is not None:
             outcome = boundedrun_memory.verdict(
                 self._watchdog, self._argv, self._memory.limit, None, self.stderr
             )

@@ -64,8 +64,9 @@ other sibling helper.
 `RawNoneHidingFormatter` is for a CLI whose epilog is laid out by hand (a prerequisites
 list, an exit-code table) and whose `None` defaults mean "not given". `None` is no value a
 person could type, so `(default: None)` would say nothing true; such an option's help
-should say instead what leaving it out means. The two bases override different methods,
-so they compose, and a non-`None` default still passes through the required-option
+should say instead what leaving it out means. Both bases define the wrap methods, and the
+shared base's overrides hand off to the raw class, so the hand-laid line breaks win; a
+non-`None` default still passes through the required-option
 override. Its tests pin the `None` and required-option logic against the same legacy
 stand-in as the base class, and check the kept line breaks through `format_help()` on the
 running interpreter.
@@ -76,6 +77,42 @@ argparse may rewrap. It also hides an empty list or tuple default, which is what
 than `(default: None)` does. An empty string is still shown, because `--flag ''` can be
 typed. Its tests pin the same logic against the legacy stand-in, and check through
 `format_help()` that the unset notes are gone and the epilog is rewrapped.
+
+## Wrapping never splits a word at a hyphen
+
+argparse wraps help with `textwrap` and its default `break_on_hyphens=True`, so at 80
+columns a tool's `--help` printed names split mid-word (`seed-top-` on one line, `up` on the
+next), and a name copied out of it did not run. `ReqAwareDefaultsFormatter` overrides
+`_split_lines` (option help) and `_fill_text` (description and epilog) to wrap at whitespace
+only, so every class here inherits the fix.
+
+Each override still delegates to argparse rather than reimplementing it: it replaces every
+`-` with a stand-in character, U+2011 NON-BREAKING HYPHEN, calls the stdlib method, and puts
+the hyphens back in what it returns. textwrap breaks a word only at an ASCII `-` (a hyphen,
+or an em dash spelled `--`), never at another non-whitespace character, and the stand-in is
+one character wide, so the line breaks are exactly those of `break_on_hyphens=False` while
+everything else argparse does is inherited: its whitespace collapse and indentation, and
+on 3.15 its color-aware `_split_lines` (gh-142035), which wraps the decolored text so ANSI
+color codes neither count toward the width nor get split across lines. An earlier version
+called `textwrap.wrap` itself and lost that. Color codes hold no `-`, so the swap never
+touches one. Text that already holds U+2011 uses a private-use character instead; text
+holding both is wrapped as argparse does, hyphen breaks included, so neither character is
+ever turned into a hyphen. Prose without a hyphen renders byte for byte as under
+`ArgumentDefaultsHelpFormatter`.
+
+A method on the shared base precedes `RawDescriptionHelpFormatter` in the MRO of any class
+that composes the two, `RawNoneHidingFormatter` and importers' own compositions alike, and a
+plain override there would refill a hand-laid epilog. So `_fill_text` hands off to the next
+class in the MRO when the formatter is a `RawDescriptionHelpFormatter`, and `_split_lines`
+does the same for a `RawTextHelpFormatter`. The tests pin both: help at a narrow width never
+ends a line on a hyphen inside a word under each class, and a raw epilog or raw option help
+reaches the output unchanged. A stand-in for 3.15's color-aware `_split_lines`, placed
+below the shared base in a test class's MRO, checks on every interpreter that colored help
+breaks where the uncolored help does and no line splits a color sequence.
+
+Usage lines need no override: argparse wraps them by whole option groups
+(`[--input-dir INPUT_DIR]`), never inside one. A single word longer than the help column is
+still broken, as before, since keeping it whole would overrun the terminal.
 
 ## Notes
 

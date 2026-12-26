@@ -300,5 +300,59 @@ class DrainWatchedTests(unittest.TestCase):
         self.assertEqual(drained, [])
 
 
+class WatchFailedMessageTests(unittest.TestCase):
+    """The message names the read error: bounded, on one line, and free of paths."""
+
+    def _text(self, error: Exception | None) -> str:
+        """The message of a failed watch whose read raised *error*."""
+        failure = boundedrun_memory.MemoryWatchFailed(["argv"], 100, read_error=error)
+        self.assertIs(failure.read_error, error)
+        self.assertFalse(failure.walk_over_time)
+        return str(failure)
+
+    def test_no_read_error_keeps_the_plain_message(self) -> None:
+        self.assertTrue(
+            self._text(None).endswith("(the tree's footprint could not be read)")
+        )
+
+    def test_the_read_errors_type_and_text_are_named_before_it_is_raised(self) -> None:
+        text = self._text(PermissionError(1, "proc_pidinfo(7) failed: denied"))
+        self.assertIn(
+            "could not be read: PermissionError: proc_pidinfo(7) failed: denied)", text
+        )
+
+    def test_an_errors_filename_never_reaches_the_message(self) -> None:
+        text = self._text(PermissionError(13, "Permission denied", "/proc/7/statm"))
+        self.assertIn("could not be read: PermissionError: Permission denied)", text)
+        self.assertNotIn("statm", text)
+
+    def test_a_text_holding_a_path_is_reduced_to_the_type(self) -> None:
+        for held in ("cannot open /a b/c", "cannot open C:\\a"):
+            with self.subTest(held=held):
+                self.assertIn(
+                    "could not be read: ValueError)", self._text(ValueError(held))
+                )
+
+    def test_an_empty_text_leaves_the_type_alone(self) -> None:
+        self.assertIn("could not be read: OSError)", self._text(OSError()))
+
+    def test_a_long_or_broken_text_is_one_bounded_line(self) -> None:
+        text = self._text(ValueError("ab\n" * 5000))
+        self.assertNotIn("\n", text)
+        self.assertLess(len(text), 500)
+
+    def test_every_unprintable_character_is_escaped(self) -> None:
+        # ESC, a right-to-left override, an isolate, and a lone surrogate.
+        text = self._text(ValueError("a\x1b[2Jb\u202ec\u2066d\udc80e"))
+        self.assertTrue(text.isprintable(), ascii(text))
+        text.encode("utf-8")
+        self.assertIn(r"ValueError: a\x1b[2Jb\u202ec\u2066d\udc80e)", text)
+
+    def test_escaping_does_not_grow_a_long_text_past_the_bound(self) -> None:
+        text = self._text(ValueError("\U000e0001" * 5000))
+        self.assertTrue(text.isprintable())
+        self.assertLess(len(text), 500)
+
+
 if __name__ == "__main__":
     unittest.main()

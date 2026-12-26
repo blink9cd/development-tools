@@ -26,8 +26,17 @@ RunCmd = Callable[[Sequence[str], "Path | None", float], "tuple[int, str, str]"]
 #: The git seam: (git argv tail, cwd) -> (returncode, stdout, stderr)
 RunGit = Callable[[Sequence[str], Path], "tuple[int, str, str]"]
 
+
+class _RanOut(int):
+    """The code of a command that outlived its bound, which no finished command gives.
+
+    A command can exit 124 by itself (``launchctl`` does, for a domain tearing down), so the
+    number alone is no signal: :func:`ran_out` asks for this type, which only the runner makes.
+    """
+
+
 #: Reported when a command outlived its bound (the GNU ``timeout`` convention).
-TIMEOUT_RC = 124
+TIMEOUT_RC: int = _RanOut(124)
 #: Reported when the executable could not be started at all.
 NOT_STARTED_RC = 127
 
@@ -46,6 +55,11 @@ OSASCRIPT = "/usr/bin/osascript"
 #: Measured: ``osascript -e <script> -x`` refuses ``-x`` as an illegal option and runs
 #: nothing, while ``-- -x`` hands ``-x`` to the script.
 END_OF_OPTIONS = "--"
+
+
+def ran_out(code: int) -> bool:
+    """Whether *code* is the runner's own word that a command outlived its bound."""
+    return isinstance(code, _RanOut)
 
 
 def run_cmd(

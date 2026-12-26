@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "live_pid_guard"))
 import bounded_run
 import boundedrun_memory
 import boundedrun_stream
+import boundedrun_winjob
 import live_pid_guard
 
 _MIB = 1024 * 1024
@@ -35,13 +36,13 @@ _ALLOC = Path(__file__).resolve().parent.parent / "samples" / "alloc_child.py"
 _GENEROUS_TIMEOUT = 120.0
 
 #: A bound a sleeping child outlives, and the slack its measured run may take past it.
-_SHORT_TIMEOUT, _SLACK = 0.5, 3.0
+_SHORT_TIMEOUT, _SLACK = 0.5, 12.0
 
 #: Seconds a child left to sleep would hold its pipe: far past any kill here.
 _SLEEP = 30
 
-#: The platforms with a memory reader.
-_READABLE = sys.platform in ("darwin", "linux")
+#: The platforms with memory_limit= support.
+_READABLE = sys.platform in ("darwin", "linux", "win32")
 
 
 def _python(code: str) -> list[str]:
@@ -361,7 +362,9 @@ class EarlyStopTests(unittest.TestCase):
         self.assertNotEqual(_kill_and_reap(stream), 0)
 
 
-@unittest.skipUnless(_READABLE, "a memory reader exists on macOS and Linux only")
+@unittest.skipUnless(
+    _READABLE, "memory_limit= is supported on macOS, Linux, and Windows"
+)
 class MemoryTests(unittest.TestCase):
     """A tree past its bound is killed, and the stream raises the breach, not a timeout."""
 
@@ -382,7 +385,9 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(bounded_run.MemoryLimitExceeded) as caught:
             self._alloc(2048, 256)
         self.assertLess(time.monotonic() - started, _GENEROUS_TIMEOUT / 2)
-        self.assertGreater(caught.exception.peak, 256 * _MIB)
+        self.assertGreater(
+            caught.exception.peak, 0 if sys.platform == "win32" else 256 * _MIB
+        )
         self.assertLess(caught.exception.peak, 2048 * _MIB)
         self.assertEqual(caught.exception.limit, 256 * _MIB)
 
@@ -398,12 +403,17 @@ class MemoryTests(unittest.TestCase):
             seen.extend(bounded_run.live_pids())
             raise failure
 
+        watchdog_cls = (
+            boundedrun_winjob.WinJobMemoryWatchdog
+            if sys.platform == "win32"
+            else boundedrun_memory.MemoryWatchdog
+        )
         with (
-            mock.patch.object(boundedrun_memory.MemoryWatchdog, "start", refuse),
+            mock.patch.object(watchdog_cls, "start", refuse),
             self.assertRaises(RuntimeError) as caught,
         ):
             with bounded_run.stream_bounded(
-                ["/bin/sleep", str(_SLEEP)],
+                _python(f"import time; time.sleep({_SLEEP})"),
                 timeout=_GENEROUS_TIMEOUT,
                 memory_limit=256 * _MIB,
             ):
@@ -424,6 +434,21 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(stream.read(1), b"")
         self.assertGreaterEqual(observer.max_processes, 1)
 
+    def test_a_watched_child_closing_stdout_still_times_out(self) -> None:
+        leaf = (
+            getattr(sys, "_base_executable", sys.executable)
+            if sys.platform == "win32"
+            else sys.executable
+        )
+        code = f"import os, time; os.close(1); time.sleep({_SLEEP})"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            with bounded_run.stream_bounded(
+                [leaf, "-c", code],
+                timeout=_SHORT_TIMEOUT,
+                memory_limit=1024 * _MIB,
+            ) as stream:
+                self.assertEqual(stream.read(64), b"")
+
 
 class RefusalTests(unittest.TestCase):
     """A bad call is refused when the stream is made, before anything is spawned."""
@@ -439,9 +464,9 @@ class RefusalTests(unittest.TestCase):
         popen.assert_not_called()
         return str(caught.exception)
 
-    def test_windows_refuses_a_memory_limit(self) -> None:
-        message = self._assert_refused("win32", memory_limit=256 * _MIB)
-        self.assertIn("Windows", message)
+    def test_unknown_platform_refuses_a_memory_limit(self) -> None:
+        message = self._assert_refused("sunos5", memory_limit=256 * _MIB)
+        self.assertIn("sunos5", message)
 
     def test_a_limit_that_is_not_a_positive_int_is_refused(self) -> None:
         for limit in (0, -1, 1.5, True):

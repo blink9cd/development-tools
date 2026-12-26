@@ -58,7 +58,8 @@ and this ``src/``'s siblings only; the text-mode stream policy arrives as argume
 
 from __future__ import annotations
 
-import shutil
+import ntpath
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -70,6 +71,12 @@ from boundedrun_drain import KillTreeFn, _kill_and_reap, _Stream, interrupt_hand
 
 #: Whatever the caller's drain returns, handed back beside the child it drained.
 _Drained = TypeVar("_Drained")
+
+#: Windows PATH / PATHEXT separator, independent of the host running the test.
+_WIN_PATHSEP = ";"
+
+#: Standard Windows PATHEXT fallback when the environment omits PATHEXT.
+_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 
 
 def _abandon(
@@ -104,27 +111,67 @@ def _stdin_mode(piped_stdin: bool) -> int:
     return subprocess.PIPE if piped_stdin else subprocess.DEVNULL
 
 
+def _env_lookup(mapping: Mapping[str, str], name: str, default: str) -> str:
+    """Case-insensitive environment variable lookup, returning *default* if absent."""
+    upper = name.upper()
+    for key, value in mapping.items():
+        if key.upper() == upper:
+            return value
+    return default
+
+
+def _resolve_win32_cmd(
+    cmd: str,
+    env: Mapping[str, str] | None,
+    is_file: Callable[[str], bool],
+) -> str | None:
+    """Resolve *cmd* via ``PATH``/``PATHEXT`` on Windows without implicit CWD lookup.
+
+    Pure and lock-free: never mutates ``os.environ``. When *env* is ``None``, inherits
+    ``PATH`` and ``PATHEXT`` from ``os.environ``; when *env* is provided, reads both
+    exclusively from *env* so an explicit *env* without ``PATH`` skips ``PATH`` search
+    rather than inheriting the parent's ``PATH``.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    pathext_env = _env_lookup(source, "PATHEXT", _DEFAULT_PATHEXT)
+    exts = [ext for ext in pathext_env.split(_WIN_PATHSEP) if ext]
+    _, suffix = ntpath.splitext(cmd)
+    has_ext = suffix.lower() in {ext.lower() for ext in exts}
+    candidates = [cmd] if has_ext else [cmd + ext for ext in exts]
+    if ntpath.dirname(cmd):
+        for candidate in candidates:
+            if is_file(candidate):
+                return candidate
+        return None
+    path_env = _env_lookup(source, "PATH", "")
+    for raw_entry in path_env.split(_WIN_PATHSEP):
+        entry = raw_entry.strip().strip('"')
+        if not entry or ntpath.normpath(entry) == ".":
+            continue
+        for candidate in candidates:
+            full = ntpath.join(entry, candidate)
+            if is_file(full):
+                return full
+    return None
+
+
 def resolve_argv(
     argv: Sequence[str],
     env: Mapping[str, str] | None,
     *,
     platform: str = sys.platform,
-    which: Callable[..., str | None] = shutil.which,
+    is_file: Callable[[str], bool] = os.path.isfile,
 ) -> list[str]:
-    """*argv* as a list, resolving ``argv[0]`` via ``PATHEXT`` on Windows.
+    """*argv* as a list, resolving ``argv[0]`` via ``PATH``/``PATHEXT`` on Windows.
 
     ``CreateProcess`` on Windows resolves ``.exe`` only, not ``.cmd`` or ``.bat``
-    wrappers that ``shutil.which`` finds on ``PATH``. Resolving ``argv[0]`` here keeps
-    ``shutil.which`` and ``run_bounded`` in agreement without invoking ``shell=True``.
+    wrappers found on ``PATH``. Resolving ``argv[0]`` here keeps wrapper resolution
+    working without invoking ``shell=True`` or mutating ``os.environ``, while excluding
+    implicit current-directory matches for bare command names.
     """
     args = list(argv)
     if platform == "win32" and args:
-        path_env = (
-            next((v for k, v in env.items() if k.upper() == "PATH"), None)
-            if env is not None
-            else None
-        )
-        resolved = which(args[0], path=path_env)
+        resolved = _resolve_win32_cmd(args[0], env, is_file)
         if resolved is not None:
             args[0] = resolved
     return args

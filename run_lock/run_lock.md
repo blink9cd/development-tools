@@ -1,4 +1,4 @@
-# run_lock.py
+# run_lock
 
 An exclusive lock on a file, held for a process's lifetime and released by the kernel when the
 process dies, **SIGKILL included**, plus a probe that asks whether it is held without taking it.
@@ -27,19 +27,23 @@ run, and probes it before install and uninstall.
 For a caller whose state belongs to the running user alone, such as a backup's run lock. On
 both `acquire` and `is_held`:
 
-- **A symlink at the lock path is refused, not followed.** The open adds `O_NOFOLLOW`, so a
-  symlink planted where the lock belongs raises `OSError`, whether or not what it names exists,
-  and that target is neither created nor opened. The errno is the platform's: Linux and macOS
-  report `ELOOP`, and FreeBSD, for one, reports `EMLINK`, so check for `OSError`, not an errno.
+- **A link at the lock path is refused, not followed.** A symlink planted where the lock
+  belongs, or on Windows a junction or any other reparse point, raises `OSError`, whether or
+  not what it names exists, and that target is neither created nor opened. POSIX opens with
+  `O_NOFOLLOW`; Windows opens the link itself and refuses what it finds on that same handle, so
+  no swap fits between the check and the open. The errno is the platform's: Linux, macOS, and
+  Windows here report `ELOOP`, and FreeBSD, for one, reports `EMLINK`, so check for `OSError`,
+  not an errno.
   Only the path's last component is guarded; a symlinked parent directory that already exists
   is still followed.
 - **An existing lock file must be this user's own.** After the open, the descriptor is
-  `fstat`ed, and a file that is not a regular file, is owned by another user, or has more than
-  one link raises `OSError` (`EPERM`, the message naming which) with the descriptor closed.
-  Without it, another user could plant the file, or a hard link to one they can open, and hold
-  the lock on it forever, so `acquire` would return `None` for good. `is_held` refuses the same
-  files, so a probe never reports such a stranger's lock as a run.
-- **What `acquire` creates is private.** The lock file is created `0o600`, and each missing
+  `fstat`ed, and a file that is not a regular file, is owned by another user, has more than
+  one link, or carries group/other permission bits raises `OSError` (`EPERM`, the message
+  naming which) with the descriptor closed. Without it, another user could plant the file,
+  or a hard link to one they can open, or open a group/world-readable file `O_RDONLY`, and
+  hold the lock on it forever, so `acquire` would return `None` for good. `is_held` refuses
+  the same files, so a probe never reports such a stranger's lock as a run.
+- **What `acquire` creates is private, on POSIX.** The lock file is created `0o600`, and each missing
   parent directory `0o700`, one at a time (both less the umask). A parent that already exists
   keeps its mode: it is never chmodded, so a shared directory is not narrowed under its other
   users. An existing lock file keeps its own mode too.
@@ -54,9 +58,14 @@ both `acquire` and `is_held`:
   passing any `mode` beside it, `0o644` included, raises `ValueError`, before anything is
   created. The default is `None` precisely so that an explicit `0o644` is told apart from an
   omitted one, rather than silently tightened to `0o600`.
-- **POSIX only.** Windows has no `O_NOFOLLOW`, so there `private=True` raises `OSError`
-  (`ENOSYS`) from `acquire` and `is_held` before anything is created or opened, rather than
-  quietly taking a lock with less protection than was asked for.
+- **On Windows, the folder decides who else may open the file.** There are no group and other
+  bits to set or to check there, so nothing refuses a lock file for being open to others: put a
+  private lock inside the user's profile, which Windows closes to other ordinary accounts. The
+  file and each parent this call makes take the permissions of the folder above, and
+  deliberately not the closed list Python writes for `0o700`: made by an elevated run, that
+  would shut the same user's ordinary runs out. Whose a file is comes from its owner as Windows
+  records it. The Administrators group counts as this user, because it owns the lock
+  that this user's own elevated run made, and anyone in it can open any file regardless.
 
 Without `private`, behavior is unchanged: a symlink at the lock path is followed, and the file
 and its parents get the default modes.
@@ -104,15 +113,22 @@ through `load_tests`, and fails if any of them goes missing from the run.
 
 `tests/test_private_symlink.py` covers `private=True`'s symlink and mode rules: a symlink at
 the lock path naming a real, separate file (missing, then present with a backdated mtime) is
-refused by both calls and the file left as it was, while the default still follows it; the
-file and folder modes under the usual umask, an existing parent's mode kept; and, on a
-simulated win32, `ENOSYS` before any `os.open`. A self-loop symlink would not do for the first:
-it fails with `ELOOP` with or without `O_NOFOLLOW`, so it proves nothing.
+refused by both calls and the file left as it was, while the default still follows it; and, on
+POSIX, the file and folder modes under the usual umask, an existing parent's mode kept. A
+self-loop symlink would not do for the first: it fails with `ELOOP` with or without
+`O_NOFOLLOW`, so it proves nothing. On a Windows account that may not make symlinks, those
+tests skip, and the junction ones below cover the same refusal.
 
 `tests/test_private_refusals.py` covers the refusals: a parent planted between the check and
 the `mkdir` (a symlink to a directory, a directory open to others, another user's directory,
 while the same user's private one is accepted), through an `os.mkdir` stand-in that plants it
 first; an existing lock file that is a hard link, a FIFO, a directory (to the probe) or another
-user's, each refused by both calls with its descriptor closed; and the `ValueError` for any
-mode beside `private=True`, the default value included. Another user is simulated by making
-`_euid` report a different user; the hard link and the FIFO are real.
+user's, each refused by both calls with its descriptor closed; a private lock and an ordinary
+one contending for the same file; and the `ValueError` for any mode beside `private=True`, the
+default value included. Another user is simulated, by making `_euid` (or, on Windows,
+`_owner_sid`) report a different one; the hard link and the FIFO are real.
+
+`tests/test_private_windows.py` runs on Windows alone: a junction at the lock path and one
+planted as its parent, a file Windows itself owns, one the Administrators group owns, a new
+parent's inherited permissions, the handle that no child process inherits, and the handle
+closed when it gets no descriptor or cannot be examined.

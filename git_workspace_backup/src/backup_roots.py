@@ -20,6 +20,11 @@ from pathlib import Path
 from backup_proc import RunGit
 
 CLAUDE_HOME_NAME = ".claude"
+_GIT_ENTRY = ".git"
+#: What a linked worktree's ``.git`` file says before the path of its own admin folder...
+_GITDIR = "gitdir: "
+#: ...and the file there naming the shared one.
+_COMMON_DIR = "commondir"
 #: What a refused layout's message says of its work tree.
 _NOT_PARENT = "is not the parent of its git directory"
 
@@ -48,6 +53,45 @@ def resolve_roots(start: Path, *, home: Path, run_git: RunGit) -> Roots:
         claude_home=home / CLAUDE_HOME_NAME,
         home=home,
     )
+
+
+def roots_on_disk(start: Path, home: Path) -> "Roots | None":
+    """The roots as the checkout's own files name them, for when git is too slow to say.
+
+    For status alone, which only reads: a run asks git, and takes nothing else's word. The
+    nearest ``.git`` at or above *start* is the primary checkout's folder, or a linked
+    worktree's file leading to it; None when it is neither, or there is none.
+    """
+    resolved = start.resolve()
+    for folder in (resolved, *resolved.parents):
+        entry = folder / _GIT_ENTRY
+        primary: "Path | None" = folder
+        if entry.is_file():
+            primary = _primary_of_linked(entry)
+        elif not (entry / "HEAD").is_file():
+            continue
+        if primary is None:
+            return None
+        return Roots(primary, home / CLAUDE_HOME_NAME, home)
+    return None
+
+
+def _primary_of_linked(entry: Path) -> "Path | None":
+    """The primary checkout of the linked worktree whose ``.git`` file is *entry*.
+
+    None for any other ``.git`` file: a submodule's admin folder names no shared one, and a
+    shared one not called ``.git`` is not in its checkout's top folder.
+    """
+    try:
+        text = entry.read_text(encoding="utf-8").strip()
+        if not text.startswith(_GITDIR):
+            return None
+        admin = entry.parent / text.removeprefix(_GITDIR)
+        shared = (admin / _COMMON_DIR).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):  # ValueError: text that is not UTF-8
+        return None
+    common = (admin / shared).resolve()
+    return common.parent if common.name == _GIT_ENTRY else None
 
 
 def is_linked_worktree(path: Path, *, run_git: RunGit) -> bool:

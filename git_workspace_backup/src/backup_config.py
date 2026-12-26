@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,8 @@ from backup_rearm import (  # noqa: E402 - same bootstrap block
 )
 
 TABLE = "workspace_backup"
+#: Optional standalone config file in a repository root, read before pyproject.toml.
+STANDALONE_CONFIG = ".workspace-backup.toml"
 DEFAULT_KEEP = 7
 _LIST_KEYS = ("extras", "regenerable", "claude_files", "home_files")
 _MEMORY_SNAPSHOT_KEY = "memory_snapshot"
@@ -102,7 +105,10 @@ def load_config(
     is_file: pyproject_config.IsFileFn = pyproject_config.default_is_file,
     read_text: pyproject_config.ReadTextFn = pyproject_config.default_read_text,
 ) -> BackupConfig:
-    """The validated table from the nearest pyproject.toml at or above *start*."""
+    """The validated config from ``.workspace-backup.toml`` at *start*, else nearest pyproject.toml."""
+    standalone = start / STANDALONE_CONFIG
+    if is_file(standalone):
+        return _load_standalone(standalone, read_text, home)
     try:
         found = pyproject_config.read_tool_table(
             start, table=TABLE, is_file=is_file, read_text=read_text
@@ -110,11 +116,30 @@ def load_config(
     except pyproject_config.ConfigError as exc:
         raise ConfigError(str(exc)) from exc
     if found is None:
-        raise ConfigError(f"no pyproject.toml at or above {start}")
+        raise ConfigError(
+            f"no pyproject.toml (or {STANDALONE_CONFIG}) at or above {start}"
+        )
     pyproject, table = found
     if not table:
         raise ConfigError(f"{pyproject} has no [tool.{TABLE}] table")
     return _validated(pyproject, table, home)
+
+
+def _load_standalone(
+    path: Path, read_text: pyproject_config.ReadTextFn, home: Path
+) -> BackupConfig:
+    """Read and validate a standalone ``.workspace-backup.toml`` file at *path*."""
+    try:
+        text = read_text(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"malformed TOML in {path}: {exc}") from exc
+    if not parsed:
+        raise ConfigError(f"{path}: configuration is empty")
+    return _validated(path, parsed, home)
 
 
 def _validated(pyproject: Path, table: dict[str, object], home: Path) -> BackupConfig:

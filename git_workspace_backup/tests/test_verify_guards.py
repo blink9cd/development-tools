@@ -36,8 +36,9 @@ _FLAGS_OFFSET = 8
 _METHOD_OFFSET = 10
 _ENCRYPTED_FLAG = 0x1
 _UNSUPPORTED_METHOD = 99
-#: A local file header is 30 fixed bytes; its name and extra-field lengths sit at 26 and 28.
+#: A local file header is 30 fixed bytes; its method sits at 8 and name/extra lengths at 26, 28.
 _LOCAL_HEADER_SIZE = 30
+_LOCAL_METHOD_OFFSET = 8
 _LOCAL_NAME_LENGTHS_OFFSET = 26
 #: A deflate block header whose type bits are 11, a type zlib refuses.
 _INVALID_DEFLATE_BLOCK = 0xFF
@@ -322,6 +323,9 @@ class DamagedArchiveTests(_Scratch):
     def test_each_damaged_archive_shape_is_unreadable_not_a_crash(self) -> None:
         path, method = self._zip("method.zip", b"fixture" * 800)
         central = method.index(_CENTRAL_HEADER)
+        # Patch both local and central headers so Python 3.14.11+'s header-mismatch check does
+        # not fail earlier with BadZipFile before open() reaches NotImplementedError.
+        struct.pack_into("<H", method, _LOCAL_METHOD_OFFSET, _UNSUPPORTED_METHOD)
         struct.pack_into("<H", method, central + _METHOD_OFFSET, _UNSUPPORTED_METHOD)
         _, encrypted = self._zip("encrypted.zip", b"fixture" * 800)
         flags_at = encrypted.index(_CENTRAL_HEADER) + _FLAGS_OFFSET

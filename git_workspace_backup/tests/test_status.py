@@ -65,7 +65,10 @@ class JudgeTests(unittest.TestCase):
         cases = {
             "agent unknown": (replace(HEALTHY, agent=bs.AGENT_UNKNOWN), "agent"),
             "agent unrecognized": (replace(HEALTHY, agent="bogus"), "agent"),
-            "last failed": (replace(HEALTHY, last_run=failed), "failed: boom"),
+            "last failed": (
+                replace(HEALTHY, last_run=failed),
+                "failed, finished t: boom",
+            ),
             "last incomplete": (
                 replace(
                     HEALTHY, last_run=replace(COMPLETE_RUN, outcome=OUTCOME_INCOMPLETE)
@@ -154,10 +157,36 @@ class JudgeTests(unittest.TestCase):
             in_icloud_drive=False,
         )
         verdict = bs.judge(facts)
-        self.assertEqual((verdict.code, len(verdict.lines)), (1, 3))
+        self.assertEqual((verdict.code, len(verdict.lines)), (1, 4))
         self.assertIn("agent", verdict.lines[0])
         self.assertIn("manifest", verdict.lines[1])
-        self.assertIn("not in iCloud", verdict.lines[2])
+        self.assertEqual(verdict.lines[2], "Notes:")
+        self.assertIn("not in iCloud", verdict.lines[3])
+
+    def test_a_failed_run_is_named_by_when_it_finished(self) -> None:
+        """Two runs that failed the same way are two failures to whoever compares them."""
+        lines = set()
+        for finished in ("2026-09-13T06:04:10-04:00", "2026-09-14T06:03:58-04:00"):
+            failed = RunRecord(finished, OUTCOME_FAILED, "boom", None, ())
+            verdict = bs.judge(replace(HEALTHY, last_run=failed))
+            self.assertEqual(
+                verdict.lines, (f"last run failed, finished {finished}: boom",)
+            )
+            lines.add(verdict.lines)
+        self.assertEqual(len(lines), 2)
+
+    def test_what_is_no_problem_stands_under_a_heading_after_the_problems(self) -> None:
+        facts = replace(
+            HEALTHY,
+            last_run=RunRecord("t", OUTCOME_FAILED, "boom", None, ()),
+            upload=bi.UPLOAD_TIMED_OUT,
+            other_machines=1,
+        )
+        lines = bs.judge(facts).lines
+        self.assertEqual((lines[1], lines[3]), ("Ran out of time:", "Notes:"))
+        self.assertIn("upload state was not read in time", lines[2])
+        self.assertIn("1 snapshot from another machine", lines[4])
+        self.assertEqual(len(lines), 5)
 
     def test_untracked_snapshot_folders_are_a_note_that_alone_leaves_exit_0(
         self,
@@ -203,8 +232,9 @@ class JudgeTests(unittest.TestCase):
                 self.assertIn(phrase, problem)
         self.assertNotIn("may share this identity", problem)
         # Still listed as untracked, as before identity: prune never touches it.
-        self.assertIn(own, verdict.lines[1])
-        self.assertIn("never prunes", verdict.lines[1])
+        self.assertEqual(verdict.lines[1], "Notes:")
+        self.assertIn(own, verdict.lines[2])
+        self.assertIn("never prunes", verdict.lines[2])
 
     def test_a_bare_untracked_folder_is_only_a_note_whatever_the_machine(self) -> None:
         for machine in (MACHINE, None):
@@ -219,6 +249,23 @@ class JudgeTests(unittest.TestCase):
         # as a TypeError from the first subtraction.
         with self.assertRaisesRegex(ValueError, "now"):
             replace(HEALTHY, now=NOW.replace(tzinfo=timezone.utc))
+
+    def test_external_paths_and_details_are_escaped_for_terminal(self) -> None:
+        evil = "dir/\x1b[31mred\x1b[0m\nforged\u202e"
+        facts = replace(
+            HEALTHY,
+            last_run=RunRecord("t", OUTCOME_FAILED, f"err {evil}", None, ()),
+            newest_manifest=replace(MANIFEST, unclassified_ignored=(evil,)),
+            untracked=(evil,),
+        )
+        verdict = bs.judge(facts)
+        joined = text_of(verdict)
+        self.assertNotIn("\x1b", joined)
+        self.assertNotIn("\u202e", joined)
+        self.assertIn("\\x1b[31m", joined)
+        self.assertIn("\\u202e", joined)
+        for line in verdict.lines:
+            self.assertNotIn("\n", line)
 
 
 class BoundaryTests(unittest.TestCase):
@@ -255,6 +302,9 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(future.code, 1)
         self.assertIn("after now", text_of(future))
         self.assertNotIn("pending", text_of(future))
+        # The time now is not in it, or the same fault would read as a new one each minute.
+        earlier = bs.judge(replace(pending, now=TAKEN - 2 * MINUTE))
+        self.assertEqual(earlier.lines, future.lines)
         at_now = bs.judge(replace(pending, now=TAKEN))
         self.assertEqual((at_now.code, len(at_now.lines)), (0, 2))
         self.assertIn("pending", at_now.lines[1])

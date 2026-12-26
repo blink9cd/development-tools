@@ -47,7 +47,10 @@ a failed item.
 
 from __future__ import annotations
 
+import errno
 import os
+import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Sequence
@@ -56,8 +59,14 @@ from operator import attrgetter
 from pathlib import Path
 
 from backup_drift import pattern_matches, pattern_reaches_beneath
-from backup_fs import read_bytes_bounded, read_regular_file, sha256_bytes
-from backup_json import is_safe_relative_name
+from backup_fs import (
+    STREAM_CHUNK_BYTES,
+    ReadTimedOut,
+    call_or_late,
+    read_regular_file as read_regular_file,
+    stream_regular_file,
+)
+from backup_json import apfs_name_key, is_safe_relative_name
 from backup_model import FailedItem, FileEntry
 from backup_vanish import (
     ROOT_CHANGED_REASON,
@@ -88,6 +97,21 @@ _ZIP_LAST_TIME = (2107, 12, 31, 23, 59, 59)
 #: A zip member keeps the Unix mode in the high 16 bits of its external attributes.
 _MODE_MASK = 0xFFFF
 _EXTERNAL_ATTR_MODE_SHIFT = 16
+#: Maximum RAM buffered per member before spilling to temporary disk storage.
+_SPOOL_LIMIT_BYTES = 1 << 20
+#: Worst-case deflate expansion: one 5-byte stored-block header per 65,535-byte block.
+_DEFLATE_BLOCK_MAX = 65535
+_DEFLATE_BLOCK_OVERHEAD = 5
+
+
+@dataclass(frozen=True)
+class StreamedMember:
+    """One member streamed into a bounded spool, with its fstat, sha256, and byte size."""
+
+    spool: tempfile.SpooledTemporaryFile[bytes]
+    status: os.stat_result
+    sha256: str
+    size: int
 
 
 class PatternError(ValueError):
@@ -170,7 +194,7 @@ def write_zip(out: Path, sources: Sequence[ZipSource]) -> ZipResult:
         _require_single_component(source.prefix)
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        writer = _ArchiveWriter(archive)
+        writer = _ArchiveWriter(archive, spool_dir=out.parent)
         for source in sources:
             for pattern in source.patterns:
                 writer.add_pattern(source, pattern)
@@ -183,18 +207,47 @@ def write_zip(out: Path, sources: Sequence[ZipSource]) -> ZipResult:
 
 
 def read_member(
-    root: Path, rel: str, timeout: float
-) -> "tuple[bytes, os.stat_result] | None":
-    """:func:`read_regular_file` on a watchdog; None when it fails or outlives *timeout*."""
-    statuses: list[os.stat_result] = []
+    root: Path,
+    rel: str,
+    timeout: float,
+    *,
+    spool_dir: "Path | None" = None,
+) -> "StreamedMember | None":
+    """Stream :func:`stream_regular_file` into a bounded spool on a watchdog; None on error.
 
-    def read_recording_status(_: Path) -> bytes:
-        data, status = read_regular_file(root, rel)
-        statuses.append(status)
-        return data
+    *spool_dir* sets where a rolled-over spool lives (the private staging folder during a
+    backup run; None leaves the choice to ``tempfile`` for direct callers). On timeout the
+    worker is canceled between chunks and any spool it opened is closed.
+    """
+    cancel = threading.Event()
+    lock = threading.Lock()
+    handed_off: list[tempfile.SpooledTemporaryFile[bytes]] = []
 
-    data = read_bytes_bounded(root / rel, timeout, reader=read_recording_status)
-    return None if data is None else (data, statuses[0])
+    def _stream() -> StreamedMember:
+        spool_path = str(spool_dir) if spool_dir is not None else None
+        spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(
+            max_size=_SPOOL_LIMIT_BYTES, dir=spool_path
+        )
+        try:
+            status, digest, size = stream_regular_file(root, rel, spool, cancel=cancel)
+            spool.seek(0)
+            with lock:
+                if cancel.is_set():
+                    raise OSError(errno.ECANCELED, f"read canceled: {rel}")
+                handed_off.append(spool)
+        except BaseException:
+            spool.close()
+            raise
+        return StreamedMember(spool, status, digest, size)
+
+    try:
+        return call_or_late(_stream, timeout)
+    except ReadTimedOut:
+        with lock:
+            cancel.set()
+            for spool in handed_off:
+                spool.close()
+        return None
 
 
 class _PatternWalk:
@@ -277,8 +330,11 @@ class _PatternWalk:
 class _ArchiveWriter:
     """Collects one archive's members, failures and skipped symlinks as it is written."""
 
-    def __init__(self, archive: zipfile.ZipFile) -> None:
+    def __init__(
+        self, archive: zipfile.ZipFile, *, spool_dir: "Path | None" = None
+    ) -> None:
         self._archive = archive
+        self._spool_dir = spool_dir
         self._written: set[str] = set()
         self._failed_directories: set[str] = set()
         self.members: list[FileEntry] = []
@@ -301,8 +357,8 @@ class _ArchiveWriter:
         self.skipped.update(
             name for _, name in self._safely_named(source, found.symlinks)
         )
-        excluded = {name.casefold() for name in source.excluded}
-        files = [rel for rel in found.files if rel.casefold() not in excluded]
+        excluded = {apfs_name_key(name) for name in source.excluded}
+        files = [rel for rel in found.files if apfs_name_key(rel) not in excluded]
         if not files:
             reason = ONLY_EXCLUDED if found.files else "matched no files"
             self.failed.append(FailedItem(item, reason))
@@ -348,15 +404,24 @@ class _ArchiveWriter:
         """
         if name in self._written:
             return False  # two entries named the same file
-        read = read_member(root, rel, MEMBER_READ_TIMEOUT_S)
+        read = read_member(root, rel, MEMBER_READ_TIMEOUT_S, spool_dir=self._spool_dir)
         if read is None:
             # Checked after the read, so a file deleted before or during it is told apart
             # from one still there that could not be read in time.
             return self._file_unread(root, rel, name, identity)
-        data, status = read
-        self._archive.writestr(_member_info(name, status), data)
+        try:
+            info = _member_info(name, read.status)
+            zip64 = _needs_zip64(read.size)
+            # ZipFile.open("w") is binary-only and accepts no newline= parameter.
+            with self._archive.open(  # reliability: ignore[RL004] ZipFile binary open
+                info, "w", force_zip64=zip64
+            ) as dest:
+                for chunk in iter(lambda: read.spool.read(STREAM_CHUNK_BYTES), b""):
+                    dest.write(chunk)
+        finally:
+            read.spool.close()
         self._written.add(name)
-        self.members.append(FileEntry(name, sha256_bytes(data), len(data)))
+        self.members.append(FileEntry(name, read.sha256, read.size))
         return False
 
     def _file_unread(
@@ -374,6 +439,12 @@ class _ArchiveWriter:
         )
         self.failed.append(FailedItem(name, reason))
         return False
+
+
+def _needs_zip64(size: int) -> bool:
+    """Whether a deflated member of *size* raw bytes may exceed ``ZIP64_LIMIT``."""
+    overhead = (size // _DEFLATE_BLOCK_MAX + 1) * _DEFLATE_BLOCK_OVERHEAD
+    return size + overhead >= zipfile.ZIP64_LIMIT
 
 
 def _member_info(name: str, status: os.stat_result) -> zipfile.ZipInfo:

@@ -14,6 +14,7 @@ import unittest
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 from _run_case import FIRST_NAME, MACHINE, START, RunCase
 
@@ -22,6 +23,7 @@ import backup_run as brun
 import run_lock
 from backup_fs import sha256_file
 from backup_ledger import LEDGER_NAME, load_ledger, read_last_run, state_dir_for
+from backup_machine import MachineError
 from backup_manifest import MANIFEST_NAME, parse_manifest
 from backup_model import (
     OUTCOME_COMPLETE,
@@ -311,6 +313,62 @@ class RunTests(RunCase):
         self.assertEqual(
             brun.summarize_run("s", (), PruneResult(Ledger(), (), ())), "snapshot s"
         )
+
+    def test_summarize_run_escapes_control_chars_in_external_names(self) -> None:
+        evil = "x\x1b[31m\nforged\u202e"
+        text = brun.summarize_run(
+            f"snap{evil}",
+            (FailedItem(f"item{evil}", f"reason{evil}"),),
+            PruneResult(Ledger(), (), (f"def{evil}",)),
+            vanished=(f"van{evil}",),
+        )
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\u202e", text)
+        self.assertIn("\\x1b[31m", text)
+
+    def test_finish_escapes_control_chars_in_defect_traceback(self) -> None:
+        defect = ValueError("boom\x1b[31m\u202e")
+        with mock.patch.object(brun, "build_snapshot", side_effect=defect):
+            self.assertEqual(self.run_backup(self.request()), brun.EXIT_ATTENTION)
+        err = self.err.getvalue()
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\u202e", err)
+        self.assertIn("Traceback (most recent call last):\n", err)
+        self.assertIn("ValueError: boom\\x1b[31m\\u202e", err)
+
+    def test_dry_run_escapes_control_chars_in_cannot_run_errors(self) -> None:
+        evil = "\x1b[31m\u202e"
+        with mock.patch.object(
+            brun, "_validation_problem", return_value=f"absent{evil}"
+        ):
+            req = replace(self.request(), dry_run=True)
+            self.assertEqual(self.run_backup(req), brun.EXIT_UNRUNNABLE)
+        err = self.err.getvalue()
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\u202e", err)
+        self.assertIn("cannot run: absent\\x1b[31m\\u202e", err)
+
+        self.err.seek(0)
+        self.err.truncate(0)
+        with mock.patch.object(
+            brun, "read_identity", side_effect=MachineError(f"bad{evil}")
+        ):
+            dry = replace(self.request(), dry_run=True)
+            self.assertEqual(self.run_backup(dry), brun.EXIT_UNRUNNABLE)
+        err2 = self.err.getvalue()
+        self.assertNotIn("\x1b", err2)
+        self.assertNotIn("\u202e", err2)
+        self.assertIn("cannot run: bad\\x1b[31m\\u202e", err2)
+
+    def test_dry_run_escapes_embedded_newline_in_plan_fields(self) -> None:
+        config = replace(self.tree.request.config, extras=("notes\nkeep: 999",))
+        request = replace(self.request(), dry_run=True, config=config)
+        with mock.patch.object(brun, "read_identity", return_value=MACHINE):
+            self.assertEqual(self.run_backup(request), brun.EXIT_OK)
+        out = self.out.getvalue()
+        self.assertIn("extras: notes\\x0akeep: 999\n", out)
+        self.assertNotIn("\nkeep: 999\n", out)
 
     def _to(self, destination: Path) -> brun.RunRequest:
         """The plain request, pointed at *destination*."""

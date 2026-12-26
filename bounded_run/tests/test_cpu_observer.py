@@ -1,10 +1,11 @@
-"""What a run's child spent on the CPU: ``cpu_observer=``, read from the reap's own rusage.
+"""What a run's child spent: ``cpu_observer=``, read from the reap's own rusage.
 
 A caller timing a child on a loaded machine (a fuzz harness replaying a corpus while every core
 is busy) sees wall time that is mostly waiting for a core. The CPU seconds the child used are
 the figure that does not move with load, and the kernel hands them over only at the reap
 (``wait4``), which ``bounded_run`` does internally. ``CpuObserver`` carries them out of a run
-without changing what the run returns.
+without changing what the run returns. The same rusage holds the child's peak resident memory,
+which it carries out too.
 
 The live tests run real children: the figure only exists at the process boundary.
 """
@@ -20,6 +21,7 @@ import types
 import unittest
 import weakref
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -67,6 +69,27 @@ _BURNS_THEN_GROWS = _BURNS_CPU + (
 )
 
 
+#: What the memory-touching children write, all of it non-zero so no page stays shared.
+_TOUCHED_BYTES = 64 * 1024 * 1024
+
+#: What the hanging child prints once it holds the memory, before it sleeps.
+_TOUCHED = "touched"
+
+#: A child that writes every page of ``_TOUCHED_BYTES`` and exits.
+_TOUCHES_MEMORY = f"held = b'x' * {_TOUCHED_BYTES}\n"
+
+#: A child that touches the memory, says so, then sleeps far past the run's timeout.
+_TOUCHES_THEN_HANGS = _TOUCHES_MEMORY + (
+    f"import time\nprint({_TOUCHED!r}, flush=True)\ntime.sleep(60)\n"
+)
+
+#: A child whose grandchild touches the memory, and which waits for it.
+_WAITS_FOR_A_TOUCHING_GRANDCHILD = (
+    "import subprocess, sys\n"
+    f"subprocess.run([sys.executable, '-c', {_TOUCHES_MEMORY!r}], check=True)\n"
+)
+
+
 #: Skips a test where ``os.wait4`` does not exist, the only place the figure is read.
 _posix_only = unittest.skipUnless(hasattr(os, "wait4"), "os.wait4 is POSIX-only")
 
@@ -91,10 +114,42 @@ class CpuObserverShapeTests(unittest.TestCase):
         boundedrun_cpu.observe_reap(_NoSeam(), observer)  # type: ignore[arg-type]
         self.assertIsNone(observer.seconds)
 
+    def test_observe_reap_covers_seam_check_and_install_with_patched_wait4(
+        self,
+    ) -> None:
+        usage = types.SimpleNamespace(ru_utime=0.25, ru_stime=0.5, ru_maxrss=16)
+
+        def fake_wait4(pid: int, options: int) -> tuple[int, int, object]:
+            return pid, 0, usage
+
+        class _BadSeam:
+            pid = 10
+            _try_wait = "not-callable"
+
+        class _GoodSeam:
+            pid = 11
+
+            def _try_wait(self, wait_flags: int) -> tuple[int, int]:
+                raise AssertionError("original seam must be shadowed")
+
+        with mock.patch.object(os, "wait4", fake_wait4, create=True):
+            bad_observer = bounded_run.CpuObserver()
+            bad_proc = _BadSeam()
+            boundedrun_cpu.observe_reap(bad_proc, bad_observer)  # type: ignore[arg-type]
+            self.assertEqual(bad_proc._try_wait, "not-callable")
+            self.assertIsNone(bad_observer.seconds)
+
+            good_observer = bounded_run.CpuObserver()
+            good_proc = _GoodSeam()
+            boundedrun_cpu.observe_reap(good_proc, good_observer)  # type: ignore[arg-type]
+            self.assertEqual(good_proc._try_wait(0), (11, 0))
+            self.assertEqual(good_observer.seconds, 0.75)
+            self.assertIsNotNone(good_observer.max_rss_bytes)
+
     def test_a_poll_that_reaps_nothing_records_nothing(self) -> None:
         # A WNOHANG look at a child still running returns pid 0; only the reap records.
         observer = bounded_run.CpuObserver()
-        usage = types.SimpleNamespace(ru_utime=0.25, ru_stime=0.5)
+        usage = types.SimpleNamespace(ru_utime=0.25, ru_stime=0.5, ru_maxrss=4)
         answers = iter([(0, 0, usage), (42, 9, usage)])
 
         def fake_wait4(pid: int, options: int) -> tuple[int, int, object]:
@@ -103,6 +158,7 @@ class CpuObserverShapeTests(unittest.TestCase):
         try_wait = boundedrun_cpu._reaping_with_rusage(42, fake_wait4, observer)
         self.assertEqual(try_wait(1), (0, 0))
         self.assertIsNone(observer.seconds)
+        self.assertIsNone(observer.max_rss_bytes)
         self.assertEqual(try_wait(0), (42, 9))
         self.assertEqual(observer.seconds, 0.75)
 
@@ -208,6 +264,87 @@ class LiveCpuTests(unittest.TestCase):
             [sys.executable, "-c", "print('ok')"], timeout=_LIVE_TIMEOUT
         )
         self.assertEqual((result.returncode, result.stdout), (0, "ok\n"))
+
+
+class MaxRssTests(unittest.TestCase):
+    """The reap's ``ru_maxrss`` rides out beside the CPU seconds, always in bytes."""
+
+    def _reaped(self, platform: str) -> bounded_run.CpuObserver:
+        """An observer after a fake reap, on *platform*, of a child whose figure is 4096."""
+        observer = bounded_run.CpuObserver()
+        usage = types.SimpleNamespace(ru_utime=0.5, ru_stime=0.25, ru_maxrss=4096)
+
+        def fake_wait4(pid: int, options: int) -> tuple[int, int, object]:
+            return pid, 0, usage
+
+        try_wait = boundedrun_cpu._reaping_with_rusage(
+            7, fake_wait4, observer, platform=platform
+        )
+        self.assertEqual(try_wait(0), (7, 0))
+        self.assertEqual(observer.seconds, 0.75)
+        return observer
+
+    def test_starts_unread(self) -> None:
+        self.assertIsNone(bounded_run.CpuObserver().max_rss_bytes)
+
+    def test_macos_reports_bytes_already(self) -> None:
+        self.assertEqual(self._reaped("darwin").max_rss_bytes, 4096)
+
+    def test_linux_kilobytes_are_scaled_to_bytes(self) -> None:
+        self.assertEqual(self._reaped("linux").max_rss_bytes, 4096 * 1024)
+
+    def test_a_child_reaped_elsewhere_leaves_both_unread(self) -> None:
+        observer = bounded_run.CpuObserver()
+
+        def gone(pid: int, options: int) -> tuple[int, int, object]:
+            raise ChildProcessError
+
+        try_wait = boundedrun_cpu._reaping_with_rusage(7, gone, observer)
+        self.assertEqual(try_wait(0), (7, 0))
+        self.assertIsNone(observer.seconds)
+        self.assertIsNone(observer.max_rss_bytes)
+
+
+@_posix_only
+class LiveMaxRssTests(unittest.TestCase):
+    """The figure from real children: the unit is right only if the size comes out right."""
+
+    def _peak(self, code: str) -> int:
+        """The peak resident memory reported for a child running *code* to its exit."""
+        observer = bounded_run.CpuObserver()
+        result = bounded_run.run_bounded(
+            [sys.executable, "-c", code], timeout=_LIVE_TIMEOUT, cpu_observer=observer
+        )
+        self.assertEqual(result.returncode, 0)
+        assert observer.max_rss_bytes is not None
+        return observer.max_rss_bytes
+
+    def test_a_child_reports_the_memory_it_touched(self) -> None:
+        peak = self._peak(_TOUCHES_MEMORY)
+        self.assertGreaterEqual(peak, _TOUCHED_BYTES)
+        # A unit mistake is a factor of 1024, so a loose ceiling still catches one.
+        self.assertLess(peak, _TOUCHED_BYTES * 16)
+
+    def test_a_small_child_after_a_larger_one_reports_its_own(self) -> None:
+        # RUSAGE_CHILDREN, the process-wide figure, would still hold the larger child's peak.
+        larger = self._peak(_TOUCHES_MEMORY)
+        smaller = self._peak("pass")
+        self.assertLess(smaller, larger)
+
+    def test_the_figure_includes_a_waited_for_grandchild(self) -> None:
+        peak = self._peak(_WAITS_FOR_A_TOUCHING_GRANDCHILD)
+        self.assertGreaterEqual(peak, _TOUCHED_BYTES)
+
+    def test_a_timed_out_child_reports_its_peak_before_the_kill(self) -> None:
+        observer = bounded_run.CpuObserver()
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            bounded_run.run_bounded(
+                [sys.executable, "-c", _TOUCHES_THEN_HANGS],
+                timeout=_HANG_TIMEOUT,
+                cpu_observer=observer,
+            )
+        self.assertIn(_TOUCHED, raised.exception.output or "")
+        self.assertGreaterEqual(observer.max_rss_bytes or 0, _TOUCHED_BYTES)
 
 
 if __name__ == "__main__":

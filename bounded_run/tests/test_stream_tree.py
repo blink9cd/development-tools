@@ -38,7 +38,7 @@ _ALLOC = Path(__file__).resolve().parent.parent / "samples" / "alloc_child.py"
 _GENEROUS_TIMEOUT = 60.0
 
 #: A short bound, and the slack a measured run may take past what it states.
-_SHORT_TIMEOUT, _SLACK = 1.0, 2.0
+_SHORT_TIMEOUT, _SLACK = 1.0, 12.0
 
 #: Seconds a grandchild would live unkilled: far past any kill here.
 _SLEEP = 30

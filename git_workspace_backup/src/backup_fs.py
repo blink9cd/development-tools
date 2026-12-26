@@ -17,7 +17,7 @@ import stat
 import sys
 import threading
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Protocol, TypeVar
 from pathlib import Path
 
 # atomic_write, the shared atomic file replacement, at one fixed place: its folder directly
@@ -29,6 +29,8 @@ from backup_json import is_safe_relative_name  # noqa: E402 - same bootstrap
 
 #: Chunk size for streaming a file into a digest without loading it whole.
 _HASH_CHUNK = 1 << 20
+#: Chunk size for streaming archive members without loading whole files into RAM.
+STREAM_CHUNK_BYTES = 64 * 1024
 #: The mode every atomic write gets, set explicitly so it depends on neither a staging
 #: file's own mode nor the caller's umask: it is what a plain open gave under the usual umask,
 #: and launchd refuses a plist anyone but its owner can write.
@@ -41,6 +43,14 @@ PRIVATE_FILE_MODE = 0o600
 
 ReadBytesFn = Callable[[Path], bytes]
 _T = TypeVar("_T")
+
+
+class _ByteSink(Protocol):
+    """Writable binary sink accepted by :func:`stream_regular_file`."""
+
+    def write(self, data: bytes, /) -> int:
+        """Write *data* bytes to the sink."""
+        ...
 
 
 def atomic_write_text(path: Path, text: str, *, private: bool = False) -> None:
@@ -102,6 +112,17 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+class ReadTimedOut(Exception):
+    """A bounded read or call outlived its bound: slow, which is no answer about the file."""
+
+
+def read_bytes_or_late(
+    path: Path, timeout: float, *, reader: ReadBytesFn = Path.read_bytes
+) -> "bytes | None":
+    """:func:`read_bytes_bounded`, except that a read past *timeout* raises ReadTimedOut."""
+    return call_or_late(lambda: reader(path), timeout)
+
+
 def read_bytes_bounded(
     path: Path, timeout: float, *, reader: ReadBytesFn = Path.read_bytes
 ) -> "bytes | None":
@@ -119,7 +140,20 @@ def call_bounded(call: Callable[[], _T], timeout: float) -> "_T | None":
     For a blocking filesystem call with no timeout parameter of its own. An abandoned call
     keeps its daemon thread until it returns; the caller has already moved on.
     """
+    try:
+        return call_or_late(call, timeout)
+    except ReadTimedOut:
+        return None
+
+
+def call_or_late(call: Callable[[], _T], timeout: float) -> "_T | None":
+    """:func:`call_bounded`, except that a call past *timeout* raises ReadTimedOut.
+
+    An ``OSError`` from *call* is reported as None; any other exception propagates back to
+    the caller rather than being swallowed on the worker thread.
+    """
     result: list[_T] = []
+    error: list[Exception] = []
 
     def _call() -> None:
         try:
@@ -127,24 +161,47 @@ def call_bounded(call: Callable[[], _T], timeout: float) -> "_T | None":
         except OSError:
             # A failure is reported to the caller as None below; nothing to add here.
             return
+        except Exception as exc:
+            error.append(exc)
 
     worker = threading.Thread(target=_call, daemon=True)
     worker.start()
     worker.join(timeout)
+    if worker.is_alive():
+        raise ReadTimedOut
+    if error:
+        raise error[0]
     return result[0] if result else None
 
 
-# O_NOFOLLOW, O_NONBLOCK and set_blocking are POSIX-only. The split is an ``if``, not a
-# module-level ``assert``: a type check is also run for win32, and such an assert makes that
-# pass skip everything below it, so every module importing this one then fails there on
-# attributes it can no longer see. The win32 arm exists only for that pass.
+# O_NOFOLLOW, O_NONBLOCK, dir_fd, and set_blocking are POSIX-only. The split is an ``if``,
+# not a module-level ``assert``: a type check is also run for win32, and such an assert
+# makes that pass skip everything below it. On win32, ``_open_regular`` rejects backslashes,
+# colons, and symlinks component by component via ``is_symlink()`` and opens with ``O_BINARY``;
+# on POSIX, it opens relative to a root descriptor with ``O_NOFOLLOW_ANY`` / ``O_NOFOLLOW``.
 if sys.platform == "win32":
 
     def _open_regular(
         root: Path, rel: str
     ) -> "tuple[int, os.stat_result]":  # pragma: only-on win32
-        """Refuse: a member is read with O_NOFOLLOW_ANY or O_NOFOLLOW, which Windows lacks."""
-        raise OSError(errno.ENOSYS, "reading a member needs O_NOFOLLOW")
+        """Open regular file *rel* beneath *root* on Windows without following symlinks."""
+        if not is_safe_relative_name(rel) or "\\" in rel or ":" in rel:
+            raise OSError(errno.EINVAL, f"not a safe name beneath the root: {rel!r}")
+        current = root
+        for part in rel.split("/"):
+            current = current / part
+            if current.is_symlink():
+                raise OSError(errno.ELOOP, f"symlink beneath root: {rel}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(current, flags)
+        try:
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
+                raise OSError(errno.EINVAL, f"not a regular file: {rel}")
+        except OSError:
+            os.close(fd)
+            raise
+        return fd, status
 
 else:  # pragma: only-on posix
     #: O_NOFOLLOW_ANY refuses a symlink in any component of the path it is given, not only
@@ -208,6 +265,36 @@ def read_regular_file(
     if limit is not None and len(data) > limit:
         raise OSError(errno.EFBIG, f"{rel} holds more than {limit} bytes")
     return data, status
+
+
+def stream_regular_file(
+    root: Path,
+    rel: str,
+    sink: _ByteSink,
+    *,
+    chunk_bytes: int = STREAM_CHUNK_BYTES,
+    cancel: "threading.Event | None" = None,
+) -> "tuple[os.stat_result, str, int]":
+    """Stream regular file *rel* under *root* into *sink*; return (fstat, sha256, size).
+
+    Opened via :func:`_open_regular` (no-follow, non-blocking until fstat, safe relative
+    name) and read in *chunk_bytes* chunks so large files never load whole into RAM.
+    When *cancel* is set between chunks, stops and raises ``OSError(ECANCELED)``.
+    """
+    fd, status = _open_regular(root, rel)
+    digest = hashlib.sha256()
+    size = 0
+    with os.fdopen(fd, "rb") as handle:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise OSError(errno.ECANCELED, f"read canceled: {rel}")
+            chunk = handle.read(chunk_bytes)
+            if not chunk:
+                break
+            digest.update(chunk)
+            sink.write(chunk)
+            size += len(chunk)
+    return status, digest.hexdigest(), size
 
 
 #: Reads *count* bytes from a descriptor; ``os.read`` but for tests.

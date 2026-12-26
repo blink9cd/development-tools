@@ -386,6 +386,36 @@ class BuildKeepalivePlistTest(unittest.TestCase):
                 )
             self.assertIn("ProcessType", str(caught.exception))
 
+    def test_refuses_empty_program_arguments(self) -> None:
+        with self.assertRaises(ValueError):
+            launchd_agent.build_keepalive_plist(
+                label=LABEL,
+                program_arguments=[],
+                working_directory="/opt/tool",
+                log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+                path_value="/usr/bin:/bin",
+            )
+
+    def test_refuses_invalid_or_dyld_environment_entries(self) -> None:
+        bad_envs = (
+            {"1BAD": "1"},
+            {"A=B": "1"},
+            {"": "1"},
+            {"DYLD_INSERT_LIBRARIES": "/tmp/a.dylib"},
+            {"dyld_library_path": "/tmp"},
+            {"FOO": "a\x00b"},
+        )
+        for env in bad_envs:
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                launchd_agent.build_keepalive_plist(
+                    label=LABEL,
+                    program_arguments=["/opt/tool/app"],
+                    working_directory="/opt/tool",
+                    log_paths=("/opt/tool/out.log", "/opt/tool/err.log"),
+                    path_value="/usr/bin:/bin",
+                    environment=env,
+                )
+
 
 #: A print with none of the fields read.
 _NO_FIELDS = launchd_agent.PrintFields(

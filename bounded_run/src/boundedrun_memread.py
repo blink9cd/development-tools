@@ -29,8 +29,8 @@ A child that forks faster than the walk reads would keep one walk from ever endi
 limit is only compared once a walk returns. So the walk compares its running total to the
 limit as it goes, returning as soon as the total is over it (a breach needs no full sum), and
 stops at :data:`MAX_WALK_PROCESSES` processes or :data:`MAX_WALK_SECONDS` on the monotonic
-clock, raising :class:`TreeWalkOverCap`: an ``OSError``, so the watchdog fails closed and
-kills the tree it can no longer measure.
+clock, raising :class:`TreeWalkOverCap` (:class:`TreeWalkOverTime` for the seconds): an
+``OSError``, so the watchdog fails closed and kills the tree it can no longer measure.
 
 Entry point assumptions
 -----------------------
@@ -157,6 +157,14 @@ class TreeWalkOverCap(OSError):
     """
 
 
+class TreeWalkOverTime(TreeWalkOverCap):
+    """The walk passed :data:`MAX_WALK_SECONDS`, this module's own time limit.
+
+    Unlike a process count, that may be a loaded host's doing as easily as the tree's. The
+    tree is killed all the same.
+    """
+
+
 class _TreeWalk:
     """One poll's walk: the pids and groups found so far, and what is left to visit."""
 
@@ -194,7 +202,7 @@ def _check_walk_caps(read: int, deadline: float, clock: Callable[[], float]) -> 
             f"tree walk passed {MAX_WALK_PROCESSES} processes; the tree cannot be measured"
         )
     if clock() > deadline:
-        raise TreeWalkOverCap(
+        raise TreeWalkOverTime(
             f"tree walk passed {MAX_WALK_SECONDS} seconds; the tree cannot be measured"
         )
 
@@ -213,7 +221,7 @@ def tree_usage(
     *root* itself always counts, so a lone child is one process. Once the running total is
     over *limit*, the walk returns at once with the total and the processes found so far.
     Past :data:`MAX_WALK_PROCESSES` processes read, or :data:`MAX_WALK_SECONDS` by *clock*,
-    it raises :class:`TreeWalkOverCap`.
+    it raises :class:`TreeWalkOverCap`, as :class:`TreeWalkOverTime` when it was the seconds.
     """
     walk = _TreeWalk(root)
     deadline = clock() + MAX_WALK_SECONDS

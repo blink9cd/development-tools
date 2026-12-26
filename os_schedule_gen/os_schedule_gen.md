@@ -19,14 +19,14 @@ backup's launchd agent does. This repository uses only the launchd half, for tha
 `git_workspace_backup/src/backup_launchd.py`, and `parse_daily_time` and `logs_dir` in
 `git_workspace_backup/git_workspace_backup.py`.
 
-Everything here is a pure function of its arguments: no subprocess, no filesystem, no
-config. That is also what makes it testable: every platform's artifact is generated and
+Every rendering function here is a pure function of its arguments: no subprocess, no
+filesystem, no config. That is also what makes it testable: every platform's artifact is generated and
 asserted from a single machine, including the two that could never run there.
 
-Installing what these functions return stays with the caller, deliberately. Generating
-a systemd unit is a total function; `systemctl --user enable` is a host mutation. Keeping
-those on opposite sides of a folder boundary is what stops the second from creeping into
-the first's tests.
+Installing what the pure library functions return stays separate from rendering:
+generating a systemd unit is a total function, while `systemctl --user enable` is a host
+mutation. The library stays pure, and the CLI's opt-in `--install` / `--uninstall` lives
+behind an injectable host seam (`src/sched_install.py`) so every test remains host-isolated.
 
 ## The one rule every generator here obeys
 
@@ -48,7 +48,8 @@ instances live in this module, and each was a real defect or a real near-miss:
 | `parse_schedule(day, time_hhmm)` | The schedule from a CLI's `--day`/`--time`; `None` when the time is malformed. |
 | `DAYS` | The weekday names, in the order Task Scheduler spells them; bound a CLI's `--day` to this. |
 | `build_task_xml(schedule, python, script, start_date, *, task_name=TASK_NAME, description=..., args=("--mode", "run"), working_directory=None, execution_limit="PT4H", logon_type="S4U")` | Schema-valid least-privilege weekly or daily Task Scheduler XML; one call to `render_task_xml`. |
-| `render_task_xml(*, task_name, description, triggers, logon_type, command, arguments, working_directory, execution_limit)` | Any least-privilege Task Scheduler task, from a trigger list. |
+| `render_task_xml(*, task_name, description, triggers, logon_type, command, arguments, working_directory, execution_limit, priority=7, restart_on_failure=None)` | Any least-privilege Task Scheduler task, from a trigger list. |
+| `RestartPolicy(interval_minutes, count)` | The policy `render_task_xml` renders as `RestartOnFailure`, which retries a program that could not start. |
 | `WeeklyAt` · `DailyAt` · `RepeatEvery` · `AtLogon` · `TaskTrigger` | The trigger types `render_task_xml` renders, and their union. |
 | `LOGON_TYPES` | The logon types `render_task_xml` accepts; the constant in `src/sched_task_xml.py` is the list. |
 | `build_systemd_units(schedule, python, script, path_value, *, unit_basename=SYSTEMD_UNIT_BASENAME, description=..., args=("--mode", "run"), working_directory=None, time_limit_seconds=RUN_TIME_LIMIT_SECONDS, environment=<none>)` | The `.service` then `.timer` text. |
@@ -88,7 +89,9 @@ defaults to the sweep's value, and those defaults are test-pinned byte for byte.
 would have been derived from the script's folder is then left out, so each scheduler uses
 its own default, unless `working_directory` names one. `build_launchd_plist` takes
 `state_dir=None` too, and `log_paths=(stdout, stderr)` in place of the two paths derived
-from it; with neither, the plist has no log keys. Its `environment=` mapping adds
+from it; with neither, the plist has no log keys. Each log path must be absolute to launchd
+(`/...`), and a Windows host may also pass one of its own drive paths, which a Mac or Linux
+host refuses. Its `environment=` mapping adds
 variables to `EnvironmentVariables` beside `PATH` (a scheduled agent's `TMPDIR`, say); by
 default it is empty and read-only, which changes no byte of the plist. `PATH` itself
 comes from `path_value` alone, so an `environment` naming it raises `ValueError`, and an
@@ -114,6 +117,7 @@ interval firing that falls during sleep.
 | Trigger | Renders |
 | --- | --- |
 | `WeeklyAt(schedule, start_date)` | A `CalendarTrigger` on the schedule's weekday and time, not before `start_date`. |
+| `DailyAt(schedule, start_date)` | A `CalendarTrigger` firing every day at the schedule's time, not before `start_date`. |
 | `RepeatEvery(minutes, start)` | A `TimeTrigger` from `start`, a naive local time, repeating every `minutes` (1 to 1440). Its `Repetition` has no `Duration`, which Task Scheduler reads as "repeat indefinitely". |
 | `AtLogon(user_id)` | A `LogonTrigger` for one `DOMAIN\user`, which the caller supplies at run time. |
 
@@ -122,13 +126,31 @@ interval firing that falls during sleep.
 always least privilege. `arguments` is an already-quoted Windows command line, and
 `execution_limit` an ISO 8601 duration such as `PT10M`. Every text field is XML-escaped.
 
-The `Settings` block is shared by every task and is not a parameter. Each task skips a run
-that would overlap the one in progress, runs a missed start as soon as it can, and ignores
-battery state. Holding those rules once is the reason there is one template rather than one
-per caller.
+The `Settings` block is shared by every task. Each task skips a run that would overlap the
+one in progress, runs a missed start as soon as it can, and ignores battery state. Holding
+those rules once is the reason there is one template rather than one per caller.
+
+Two keywords tune it, for a long-running caller such as a tray app:
+
+- `priority` is the process priority class, 0 (highest) to 10. It defaults to 7, Task
+  Scheduler's own below-normal default; a tray app passes 5 to run at normal priority.
+- `restart_on_failure` takes a `RestartPolicy(interval_minutes, count)` and renders a
+  `RestartOnFailure` element: when the program could not start, Task Scheduler retries every
+  `interval_minutes` (1 to 44640, the schema's one minute to 31 days), at most `count`
+  times (1 to 255). It defaults to None, which renders no element. It does **not** retry a
+  program that ran and then failed or was ended. Measured on Windows 11 on 2026-12-23: a
+  program ended from outside (exit `0xffffffff`) was not restarted in almost five minutes,
+  one that ran and exited `1` ran once in two and a half minutes, and only one that could
+  not be started (`0x80070002`) was tried again. To bring a program back however it
+  stopped, give its task a `RepeatEvery` trigger: the `IgnoreNew` policy every task here
+  carries makes a repeat do nothing while the program runs.
+
+With both left at their defaults the output is byte for byte what it was before they
+existed, so an already-installed task re-registers unchanged.
 
 The renderer raises `ValueError` before producing any XML when there are no triggers, when
-the logon type is not in `LOGON_TYPES`, or when a repeat interval is outside 1 to 1440 minutes.
+the logon type is not in `LOGON_TYPES`, when a repeat interval is outside 1 to 1440 minutes,
+when the priority is outside 0 to 10, or when a restart policy is outside its bounds.
 
 `build_task_xml` keeps its positional signature, and with its keywords left at their
 defaults its output is the sweep's task, which a test pins byte for byte.
@@ -136,11 +158,14 @@ defaults its output is the sweep's task, which a test pins byte for byte.
 ## The command line
 
 It renders one schedule into any of the four targets and writes the files into
-`--output-dir` (created if missing) or prints them to `--stdout`. It installs nothing:
-register each file with its own scheduler afterward.
+`--output-dir` (created if missing) or prints them to `--stdout`. In those modes it
+installs nothing: register each file with its own scheduler afterward. Pass `--install`
+or `--uninstall` (with `--apply` to execute) to preview or apply native OS scheduler
+registration directly.
 
 ```text
-python os_schedule_gen.py --name NAME --program PATH (--output-dir DIR | --stdout)
+python os_schedule_gen.py --name NAME (--output-dir DIR | --stdout | --install | --uninstall)
+                             [--apply] [--program PATH]
                              [--time HH:MM] [--day DAY]... [--every-hour]
                              [--every-minutes MINUTES] [--arg WORD]... [--env KEY=VAL]...
                              [--target TARGET]... [--force] [--description TEXT]
@@ -152,15 +177,18 @@ python os_schedule_gen.py --name NAME --program PATH (--output-dir DIR | --stdou
 | Option | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `--name` | yes | n/a | `[A-Za-z0-9][A-Za-z0-9._-]*` only: a leading `-` or `.`, and `.` and `..`, are refused. The systemd unit basename, the launchd `Label`, the task `\<name>`, and every file name. |
-| `--time HH:MM` | conditional | n/a | The 24-hour time it fires. Required unless `--every-hour` or `--every-minutes` is given. |
+| `--time HH:MM` | conditional | n/a | The 24-hour time it fires. Required unless `--every-hour`, `--every-minutes`, or `--uninstall` is given. |
 | `--day DAY` | no | none: every day | A `DAYS` member, repeatable (deduplicated and ordered). Given, the schedule is weekly or multi-day; omitted, daily. |
 | `--every-hour` | no | off | Fire every hour at `--time`'s minute (or `:00` when `--time` is omitted). Cannot be combined with `--day` or `--every-minutes`. |
 | `--every-minutes MINUTES` | no | none | Repeat every `1..1440` minutes. Cannot be combined with `--time`, `--day`, or `--every-hour`. Refused for `cron` unless it divides 60 or is whole hours dividing 24. |
-| `--program PATH` | yes | n/a | The executable. |
+| `--program PATH` | conditional | n/a | The executable. Required unless `--uninstall` is given. |
 | `--arg WORD` | no | none | One argument word, repeatable, in order. Write a word starting with `-` as `--arg=--mode`. |
-| `--env KEY=VAL` | no | none | Extra environment variable, repeatable, for `systemd`, `launchd`, and `cron` (refused for `task-xml`). Use `--path-env` for `PATH`. |
-| `--output-dir DIR` | mutually exclusive with `--stdout` | n/a | Directory the files are written into; created (with parents) if missing after validation passes. |
-| `--stdout` | mutually exclusive with `--output-dir` | off | Print rendered output to stdout instead of writing files (single-file output is raw; multi-file output adds `--- <name> ---` headers; Task XML is decoded from UTF-16). |
+| `--env KEY=VAL` | no | none | Extra environment variable, repeatable, for `systemd`, `launchd`, and `cron` (refused for `task-xml`). Use `--path-env` for `PATH`. Do not pass secrets here or in `--arg`; generated files store them in plaintext. |
+| `--output-dir DIR` | one of `--output-dir` / `--stdout` / `--install` / `--uninstall` | n/a | Directory the files are written into; created (with parents) if missing after validation passes. |
+| `--stdout` | one of `--output-dir` / `--stdout` / `--install` / `--uninstall` | off | Print rendered output to stdout instead of writing files (single-file output is raw; multi-file output adds `--- <name> ---` headers; Task XML is decoded from UTF-16). |
+| `--install` | one of `--output-dir` / `--stdout` / `--install` / `--uninstall` | off | Print the dry-run OS installation plan (directories to create, destination files, and registration commands). Add `--apply` to execute. Refused for `cron` (emit-only). |
+| `--uninstall` | one of `--output-dir` / `--stdout` / `--install` / `--uninstall` | off | Print the dry-run OS removal plan for `--name` (deregister command and files to remove). Add `--apply` to execute. Refused for `cron` (emit-only). |
+| `--apply` | no | off | Execute the `--install` or `--uninstall` plan instead of dry-run output; refused without `--install` or `--uninstall`. |
 | `--target` | no | all four | `task-xml`, `systemd`, `launchd`, or `cron`; repeatable. |
 | `--force` | no | off | Overwrite files that already exist. |
 | `--description` | no | `Scheduled job <name>` | systemd `Description=` and the task's `Description`. |
@@ -176,9 +204,9 @@ The files are `<name>.xml` (UTF-16 with a byte-order mark, as `schtasks /XML` ex
 a newline). Stdout lists one path per file written. Every target is rendered, and every
 destination checked, before the first file is written, so a refusal or an existing file
 leaves the directory as it was. Each file is written through a temporary file and an
-atomic rename, created with mode 0644 less the process umask (0600 under `umask 077`). The
-umask is applied by the kernel at creation rather than read with `os.umask`, whose
-set-and-restore would briefly change it for every thread in the process.
+atomic publish (mode `0600` less the process umask, and a missing `--output-dir` is created
+with mode `0700`). Do not pass secrets in `--env` or `--arg`: generated scheduler files
+store them in plaintext.
 
 The command line maps onto the builders with *script* `None`: `--program` is the
 executable and `--arg` its words, so the working directory is only ever the one
@@ -188,9 +216,9 @@ executable and `--arg` its words, so the working directory is only ever the one
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Every file was written (or printed to `--stdout`). |
+| 0 | Every file was written (or printed to `--stdout`), or the `--install`/`--uninstall` dry run or `--apply` completed. |
 | 1 | A destination already exists and `--force` was not given; nothing was written. |
-| 2 | Bad input: an option refused by the parser, a malformed `--time`, a name outside the set, a non-directory `--output-dir`, a relative `--working-directory` or `--log-dir`, a value holding a line break, or a value a builder refuses (named with its target and option). Also a file or directory that could not be created or written; the files listed before it were. |
+| 2 | Bad input: an option refused by the parser, a malformed `--time`, a name outside the set, a non-directory `--output-dir`, a relative `--working-directory` or `--log-dir`, a value holding a line break, or a value a builder refuses (named with its target and option). Also a file or directory that could not be created or written, or an `--install`/`--uninstall` OS command that failed. |
 
 ### Examples
 
@@ -257,12 +285,17 @@ A path is data, and a scheduler must read it back as exactly that path. So:
   backslashes doubled before a `"` (which is itself escaped) and at the end. The Task
   XML's script word is always quoted and escaped the same way, so a `"` or a trailing `\`
   in it cannot end the quote early.
-- **A `.bat` or `.cmd` program:** it is not run by `CommandLineToArgvW`. `cmd.exe` parses its
-  command line instead, and treats `=`, `,`, and `;` as delimiters between arguments, so
-  `--level=3` arrives in a batch file as two words. The bare-word rule's guarantee that each
-  argument arrives as exactly the word given covers programs that split their command line
-  with `CommandLineToArgvW`, the Microsoft C runtime's rule, and not batch files.
-- **systemd `Description=`:** it gets `%` doubled, and one ending in `\` or starting or
+- **A `cmd.exe`, `.bat`, or `.cmd` program is not run by `CommandLineToArgvW`.** `cmd.exe`
+  parses its command line instead, and treats `=`, `,`, and `;` as delimiters between
+  arguments, so `--level=3` arrives in a batch file as two words. Worse, `cmd.exe` does
+  not treat `\"` as an escaped quote, so `CommandLineToArgvW` quoting of an embedded `"`
+  closes the quote early and exposes following shell metacharacters (`&`, `|`, `>`, `<`,
+  `^`, `%`) to `cmd.exe` execution. `build_task_xml` refuses (raises `ValueError`; CLI
+  exits `2`) any `cmd`, `cmd.exe`, `.bat`, or `.cmd` target (including trailing spaces or
+  dots) when `script` or `args` contains `"` or any of `& | > < ^ %`. For safe arguments
+  the CLI still emits a warning to stderr, and also warns when `task-xml` contains a
+  `%NAME%` pattern.
+- **systemd `Description=`** gets `%` doubled, and one ending in `\` or starting or
   ending in whitespace raises `ValueError`, as `WorkingDirectory=` does. A
   `unit_basename` outside `[A-Za-z0-9._-]`, or not starting with a letter or digit, raises
   `ValueError`: no escape keeps any other character in a unit name as written, and a

@@ -168,9 +168,9 @@ class PreservedModeTest(Scratch):
     than this module's.
 
     Every assertion compares a mode read back from disk against another read
-    back the same way, never a literal: Windows' `chmod` only toggles the
-    read-only flag, so a literal would pin the author's platform rather than the
-    running one.
+    back the same way, never a literal: on Windows, `chmod` only toggles the
+    read-only flag and `_set_mode` is a no-op, so these tests verify POSIX mode
+    preservation on POSIX hosts and host-consistent default modes on Windows.
     """
 
     def seeded(self, name: str, mode: int) -> tuple[Path, int]:

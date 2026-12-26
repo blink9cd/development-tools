@@ -30,6 +30,8 @@ import time
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
+from boundedrun_capture import OutputLimitExceeded
+
 #: Seconds allowed for the pipes to drain after the tree kill. Generous relative to the 0.94s
 #: taskkill + immediate drain measured on Windows: this is a safety net, not a tuning knob, and
 #: exceeding it means the kill did not work, which we report rather than wait out.
@@ -183,8 +185,16 @@ def _kill_and_reap(proc: subprocess.Popen[_Stream], kill_tree_fn: KillTreeFn) ->
     kill_tree_fn(proc.pid)
     try:
         proc.communicate(timeout=KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OutputLimitExceeded):
         pass  # the caller's re-raised interrupt is the outcome; see the docstring
+
+
+def _read_clock(clock: Clock) -> float:
+    """Read *clock* and reject non-finite values (such as NaN) that would defeat the deadline."""
+    reading = clock()
+    if not math.isfinite(reading):
+        raise ValueError(f"clock returned a non-finite reading: {reading!r}")
+    return reading
 
 
 def _wait_on_clock(
@@ -202,10 +212,10 @@ def _wait_on_clock(
     which is why :func:`refuse_clock_with_stdin` keeps non-empty input away from here. Raises
     TimeoutExpired once the clock passes the deadline, for the caller's tree kill to handle.
     """
-    deadline = clock() + timeout
+    deadline = _read_clock(clock) + timeout
     pending = stdin_data
     while True:
-        remaining = deadline - clock()
+        remaining = deadline - _read_clock(clock)
         if remaining <= 0:
             # Replaced by the caller's own raise, which names argv and carries the output.
             raise subprocess.TimeoutExpired([], timeout)
